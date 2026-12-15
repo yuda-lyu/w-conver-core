@@ -1,0 +1,34 @@
+{
+  "name": "w-convercr",
+  "version": "1.0.0",
+  "description": "與傳輸無關之w-conver協定與會期核心",
+  "main": "dist/w-convercr.umd.js",
+  "dependencies": {
+    "wsemi": "^1.9.113"
+  },
+  "devDependencies": {
+    "w-package-tools": "^1.1.40"
+  },
+  "scripts": {
+    "test": "mocha --parallel \"test/*.test.mjs\" --timeout 180000",
+    "deploy": "gh-pages -d docs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yuda-lyu/w-convercr.git"
+  },
+  "keywords": [
+    "protocol",
+    "session",
+    "rpc",
+    "chunk",
+    "websocket",
+    "socket.io",
+    "協定",
+    "會期",
+    "分片傳輸",
+    "即時通訊"
+  ],
+  "author": "yuda-lyu(semisphere)",
+  "license": "MIT"
+}
