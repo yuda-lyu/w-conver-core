@@ -1,0 +1,831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    
+    <meta charset="utf-8">
+    <title>sessionServer.mjs - Documentation</title>
+    
+    
+    <script src="scripts/prettify/prettify.js"></script>
+    <script src="scripts/prettify/lang-css.js"></script>
+    <!--[if lt IE 9]>
+      <script src="//html5shiv.googlecode.com/svn/trunk/html5.js"></script>
+    <![endif]-->
+    <link type="text/css" rel="stylesheet" href="styles/prettify.css">
+    <link type="text/css" rel="stylesheet" href="styles/jsdoc.css">
+    <script src="scripts/nav.js" defer></script>
+    
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body>
+
+<input type="checkbox" id="nav-trigger" class="nav-trigger" />
+<label for="nav-trigger" class="navicon-button x">
+  <div class="navicon"></div>
+</label>
+
+<label for="nav-trigger" class="overlay"></label>
+
+<nav >
+    
+    
+    <h2><a href="index.html">Home</a></h2><h3>Global</h3><ul><li><a href="global.html#createKit">createKit</a></li><li><a href="global.html#isChunkBytes">isChunkBytes</a></li><li><a href="global.html#isPosInt">isPosInt</a></li><li><a href="global.html#isTimerMs">isTimerMs</a></li><li><a href="global.html#pickTimer">pickTimer</a></li><li><a href="global.html#safeTrace">safeTrace</a></li><li><a href="global.html#snapKeys">snapKeys</a></li><li><a href="global.html#u8Len">u8Len</a></li></ul>
+    
+</nav>
+
+<div id="main">
+    
+    <h1 class="page-title">sessionServer.mjs</h1>
+    
+
+    
+
+
+
+    
+    <section>
+        <article>
+            <pre class="prettyprint source linenums"><code>import evEmit from 'wsemi/src/evEmit.mjs'
+import genPm from 'wsemi/src/genPm.mjs'
+import genID from 'wsemi/src/genID.mjs'
+import maskDiagErr from 'wsemi/src/maskDiagErr.mjs'
+import isPlainObj from 'wsemi/src/isPlainObj.mjs'
+import { PROTOCOL_VERSION, ERR } from './protocol.mjs'
+import { encodeEnvelope, decodeEnvelope } from './envelope.mjs'
+import { createAssembler } from './assembler.mjs'
+import { authSecrets } from './authSecrets.mjs'
+import { createKit, okConn } from './_kit.mjs'
+import { snapKeys, isChunkBytes } from './_util.mjs'
+
+
+/**
+ * 建立伺服端會期層(與傳輸無關): 協定2之組裝、握手、派發、回覆、推送與違規處置; 傳輸之建立與拆除由轉接層負責
+ *
+ * 轉接層以readSessionOpt(rd, 'server')取得po, 建evem實例wo(監聽者以wo.on掛載: 'execute'、'clientPush'、'connChange'、'error'), 並對每條傳輸連線呼叫ss.attach(conn)
+ *
+ * conn(轉接層之傳輸物件)之成員:
+ * - id(非空字串, 連線識別, 同時存在者不可重複)、address(字串, 選用)、query與headers(選用, 原樣交給verifyConn)、peerChunkBytes(選用, 對端告知之片長)
+ * - sendChunk(meta, bytes, ackCb): 送出一片; 回傳false表示無法送出(斷線), 回傳{ release() }者於該訊息之全部片段落定時呼叫release, 其他回傳值(undefined、true)表示已送出且無須釋放; 收到對端之ack時以ack物件呼叫ackCb
+ * - sendControl(obj): 送出控制訊息, obj為{ t:'hello', v, chunkBytes, maxMessageBytes }(轉接層可附加傳輸鍵)或{ t:'partial expired', id }
+ * - close(reason)、terminate(reason, 選用): 關閉連線; terminate用於已交給傳輸之位元組無從收回時(ack逾時), 未提供則以close代之; reason恆為ERR_CODES之一
+ *
+ * 呼叫順序: attach(conn) → (未驗證模式)收到對端hello時呼叫回傳之onHello(h) → 每片呼叫onChunk(meta, bytes, ack); 傳輸層收到無法解成片段之訊框(如文字訊框、長度不合之二進位框)時呼叫onViolation(計一次協定違規) → 傳輸關閉時呼叫onClose(); 停止服務時先呼叫ss.stopSessions()再拆除傳輸
+ * 回傳之處理器綁定該次attach之連線; 同一傳輸物件重連時須重新attach(新conn.id), 並丟棄舊連線之遲到事件(核心不辨識事件來源)
+ *
+ * 握手期限: 核心於attach起算ackTimeoutMs, 逾時以terminate優先(無則close)結束連線並發error('protocol error'); 轉接層若自傳輸建立起另有握手期限(含升級前之階段), 應於其期限屆至時自行結束該傳輸並呼叫onClose()(核心之計時器隨之清除)
+ *
+ * 名額(每連線maxInflightPerConn): execute請求自收到起占用一個名額, 至其回覆之全部片段落定(獲ack、失敗、cancel停止或連線結束)才釋放, 即名額計入執行中與回覆外送中之請求(push無回覆, 至驗證通過並回ack即釋放); 對端不回ack時外送量、ack計時器與已編碼位元組之總量因而有界; 超額者ack'too many pending'(不計違規); 同id之請求於其執行中或回覆未落定時再來者ack'protocol error'並計違規(不覆寫傳送中之回覆); cancel只標記取消(遲到之回覆被丟棄)並停止傳送中之回覆, 不提早釋放仍在執行之處理之名額(名額計的是仍在執行之處理); 慢速連線上回覆尚未獲ack時之新請求會因占滿而得'too many pending'
+ * 外送上限: 推送(pushAll、pushTo)於該連線之外送(含傳送中之回覆)達maxInflightPerConn時reject 'server busy'; 回覆不因外送上限被拒(其數量已受名額約束)
+ *
+ * 全部計時器(組裝逾時、ack逾時、hello逾時)經o.timer(未給用全域計時器), 其觸發皆可由trace觀察; 連線關閉、落定或stopSessions後不殘留計時器
+ * 監聽者、verifyConn、onTrace、funLog與conn之成員拋錯或回傳被拒絕之Promise時皆被隔離, 不會成為uncaughtException或unhandled rejection
+ *
+ * 身分驗證責任: 本套件不驗證權杖, 只於握手(apiType為'connect')與每則請求('execute'、'push')呼叫po.verifyConn, 嚴格回true(或resolve true)才放行; 未給verifyConn則全放行, 給了而無效則全拒絕; 使用方須自行完整驗證(權杖有效、使用者存在且啟用、部署方授權)
+ * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(scope為'conn'、'total'或'inflight')、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'verify-late': {}(連線驗證或逐則驗證之結果晚於連線結束或停止而被丟棄)、'reply-dropped': { id }、'stop': { inflight }
+ *
+ * @memberof WConvercr
+ * @param {Object} o 輸入設定物件
+ * @param {Object} o.po 輸入readSessionOpt(rd, 'server')之結果; 其errs於建立後之下一個微任務以error事件發出
+ * @param {Object} o.wo 輸入wsemi evem所建之事件實例
+ * @param {Function} [o.diag] 輸入wsemi getDiag所得之診斷函數, 未給則依po.logDetail與po.funLog建立
+ * @param {Function} [o.trace] 輸入觀察通知函數(type, info), 未給則依po.onTrace建立
+ * @param {Object} [o.timer] 輸入計時器{ setTimeout, clearTimeout }, 未給用全域
+ * @returns {Object} 回傳{ checkConn, hello, attach, pushAll, pushTo, connIds, stopSessions, emit }; o之鍵不合時同步拋錯invalid o.&lt;鍵>: ...
+ */
+function createServerSession(o) {
+    let kit = createKit(o, 'server')
+    let { po, wo, diag, trace, diagAuth, emitSafe, emitSafeD, emitError, closeConn, sendControl } = kit
+
+    //states, 每連線狀態(鍵為轉接層給之連線id)
+    let states = new Map()
+    let stopping = false
+
+    //asm, 全部連線共用之組裝器(全域位元組上限)
+    let asm = createAssembler({
+        chunkBytes: po.chunkBytes,
+        maxMessageBytes: po.maxMessageBytes,
+        maxPendingPerConn: po.maxPendingPerConn,
+        maxPendingBytesPerConn: po.maxPendingBytesPerConn,
+        maxPendingBytesTotal: po.maxPendingBytesTotal,
+        partialTtlMs: po.partialTtlMs,
+        timer: kit.timer,
+        onExpire: (connKey, id) => {
+            let st = states.get(connKey)
+            if (st &amp;&amp; st.alive) {
+                sendControl(st.conn, { t: 'partial expired', id })
+            }
+        },
+        trace,
+    })
+
+    //建構期之錯誤: 下一個微任務發出(使用端於建立後掛監聽即可收到)
+    Promise.resolve().then(() => {
+        for (let m of po.errs) {
+            emitError(m)
+        }
+    })
+
+    /**
+     * 取得目前已通過握手(ready)之連線id
+     *
+     * @memberof WConvercr
+     * @function connIds
+     * @returns {Array} 回傳連線id字串陣列(依連線加入順序; 尚未通過握手或已中斷者不在內)
+     */
+    function connIds() {
+        let r = []
+        for (let st of states.values()) {
+            if (st.ready) {
+                r.push(st.id)
+            }
+        }
+        return r
+    }
+
+    /**
+     * 取得伺服端hello之內容(核心於連線通過驗證後自行以conn.sendControl送出; 此函數供轉接層查閱協商值)
+     *
+     * @memberof WConvercr
+     * @function hello
+     * @returns {Object} 回傳{ v, chunkBytes, maxMessageBytes }
+     */
+    function hello() {
+        return { v: PROTOCOL_VERSION, chunkBytes: po.chunkBytes, maxMessageBytes: po.maxMessageBytes }
+    }
+
+    /**
+     * 於傳輸握手階段檢查連線是否放行(verifyConn之唯一出口): 嚴格回傳true才放行, 拋錯、reject、非true、輸入非一般物件、verifyConn給了而非函數(建構時已發error)或檢查期間已停止一律不通過
+     *
+     * @memberof WConvercr
+     * @function checkConn
+     * @param {Object} inp 輸入{ apiType, authorization, query, headers, address }(authorization非字串者視為空字串)
+     * @returns {Promise} 回傳Promise, 恆resolve布林值(true為放行); 未給verifyConn時, 輸入為一般物件且未停止者為true
+     */
+    async function checkConn(inp) {
+        let s
+        try {
+            if (stopping || po.verifyDenyAll) {
+                return false
+            }
+            if (!isPlainObj(inp)) {
+                return false
+            }
+            let authorization = inp.authorization
+            s = Object.freeze({ apiType: inp.apiType, authorization: typeof authorization === 'string' ? authorization : '', query: inp.query, headers: inp.headers, address: inp.address })
+        }
+        catch (err) {
+            return false
+        }
+        if (po.verifyConn === null) {
+            return true
+        }
+        try {
+            let r = await po.verifyConn(s)
+            if (stopping) {
+                return false
+            }
+            return r === true
+        }
+        catch (err) {
+            kit.callD(diagAuth(s.authorization), 'verifyConn threw', { apiType: s.apiType }, () => err, 'error')
+            return false
+        }
+    }
+
+    //teardown, 連線狀態清空(冪等): 組裝槽清空、外送以disconnected落定、inflight標記取消並清空
+    function teardown(st) {
+        if (!st.alive) {
+            return
+        }
+        st.alive = false
+        kit.clearT(st.helloTimer)
+        st.helloTimer = null
+        if (states.get(st.id) === st) {
+            states.delete(st.id)
+        }
+        st.asm.clear()
+        for (let h of [...st.sends]) {
+            h.cancel(ERR.DISCONNECTED)
+        }
+        st.sends.clear()
+        st.replies.clear()
+        for (let [id, rec] of st.inflight) {
+            rec.cancelled = true
+            if (!rec.done &amp;&amp; rec.kind !== 'push' &amp;&amp; trace) {
+                trace('reply-dropped', { id })
+            }
+            rec.done = true //已通報: 處理器其後才落定者由reply直接略過, 每個請求至多一次reply-dropped
+        }
+        st.inflight.clear()
+        if (!stopping &amp;&amp; st.ready) {
+            emitSafe('connChange', connIds())
+        }
+    }
+
+    //dropConn, 本端結束該連線: 先清狀態再通知傳輸(其後轉接層之onClose為空操作)
+    function dropConn(st, reason, hard) {
+        teardown(st)
+        closeConn(st.conn, reason, hard)
+    }
+
+    //guard, 內部處理之非預期例外不外洩至轉接層: 記診斷並結束該連線
+    function guard(st, fn) {
+        try {
+            fn()
+        }
+        catch (err) {
+            kit.callD(diag, 'internal error', undefined, () => err, 'error')
+            dropConn(st, ERR.PROTOCOL_ERROR)
+        }
+    }
+
+    //sendOf, 對一個連線送出一則訊息之全部片段; 片長取己方與對端之較小者; ack逾時者中斷該連線
+    function sendOf(st, id, bytes, onAck) {
+        let h = kit.startSend({
+            conn: st.conn,
+            alive: () => st.alive,
+            id,
+            bytes,
+            chunkBytes: Math.min(po.chunkBytes, st.peer),
+            onAck,
+            onTimeout: () => {
+                if (st.alive) {
+                    dropConn(st, ERR.TIMEOUT, true)
+                }
+            },
+        })
+        if (!st.alive) {
+            h.cancel(ERR.DISCONNECTED) //sendChunk之內同步結束了該連線(其時句柄尚未登記, teardown取消不到): 此處補取消, 不殘留ack計時器
+            return h
+        }
+        st.sends.add(h)
+        let del = () => st.sends.delete(h)
+        h.promise.then(del, del)
+        return h
+    }
+
+    //toRejectValue, pm.reject之值: 經maskDiagErr(以該請求之authorization為秘密), 不可序列化者為'handler error'
+    function toRejectValue(v, authorization) {
+        let m
+        try {
+            m = maskDiagErr(v, authSecrets(authorization))
+        }
+        catch (err) {
+            m = ERR.HANDLER_ERROR
+        }
+        //Symbol、函數於序列化時被省略(客戶端將收到undefined), 屬不可序列化
+        if (typeof m === 'symbol' || typeof m === 'function') {
+            m = ERR.HANDLER_ERROR
+        }
+        return m
+    }
+
+    //reply, 回覆execute結果(回覆封套一律新建)
+    function reply(st, id, rec, res) {
+        if (rec.done) {
+            return
+        }
+        rec.done = true
+        if (rec.cancelled || !st.alive) {
+            if (st.inflight.get(id) === rec) {
+                st.inflight.delete(id)
+            }
+            if (trace) {
+                trace('reply-dropped', { id })
+            }
+            return
+        }
+        let env = { t: 'res', id, state: res.state }
+        if (res.state === 'success') {
+            env.output = res.output
+        }
+        else {
+            env.msg = res.msg
+        }
+        let enc = encodeEnvelope(env)
+        if (!enc.ok) {
+            if (res.state === 'success') {
+                emitError(ERR.INVALID_OUTPUT)
+                enc = encodeEnvelope({ t: 'res', id, state: 'error', msg: ERR.INVALID_OUTPUT })
+            }
+            else {
+                enc = encodeEnvelope({ t: 'res', id, state: 'error', msg: ERR.HANDLER_ERROR })
+            }
+        }
+        if (enc.bytes.length > po.maxMessageBytes) {
+            enc = encodeEnvelope({ t: 'res', id, state: 'error', msg: ERR.MESSAGE_TOO_LARGE })
+        }
+        //名額交棒: 請求之名額(inflight)交給外送中之回覆(replies), 至回覆之全部片段落定才釋放(admit以兩者之和計上限、兩者皆擋同id);
+        //先登錄回覆再釋放請求, 送出時(conn.sendChunk、trace)同步重入亦不見名額空出
+        let h = sendOf(st, id, enc.bytes, null)
+        st.replies.set(id, h)
+        if (st.inflight.get(id) === rec) {
+            st.inflight.delete(id)
+        }
+        let done = () => {
+            if (st.replies.get(id) === h) {
+                st.replies.delete(id)
+            }
+        }
+        h.promise.then(done, done)
+    }
+
+    //dispatchExecute, 逐一呼叫當下之監聽者、各自隔離; pm以第一次落定為準
+    function dispatchExecute(st, env, rec) {
+        let id = env.id
+        let n = wo.listenerCount('execute')
+        if (n === 0) {
+            reply(st, id, rec, { state: 'error', msg: ERR.NO_HANDLER })
+            return
+        }
+        let pm = genPm()
+        let rs = pm.resolve
+        let rj = pm.reject
+        let settled = false
+        pm.resolve = (v) => {
+            if (!settled) {
+                settled = true
+                rs(v)
+            }
+        }
+        pm.reject = (v) => {
+            if (!settled) {
+                settled = true
+                rj(v)
+            }
+        }
+        pm.then(
+            (output) => reply(st, id, rec, { state: 'success', output }),
+            (v) => reply(st, id, rec, { state: 'error', msg: toRejectValue(v, env.authorization) })
+        )
+        let ctx = Object.freeze({ clientId: st.id, address: st.address })
+        let failed = 0
+        evEmit(wo, 'execute', [env.func, env.input, pm, ctx], {
+            funError: (err) => {
+                failed += 1
+                kit.callD(diagAuth(env.authorization), ERR.LISTENER_THREW, { code: 'execute' }, () => err, 'error')
+                if (failed === 1) {
+                    emitSafe('error', ERR.LISTENER_THREW)
+                }
+                //全部監聽者皆失敗(同步拋錯或回傳之Promise被reject)而pm未落定 → handler error
+                if (failed >= n &amp;&amp; !settled) {
+                    settled = true
+                    reply(st, id, rec, { state: 'error', msg: ERR.HANDLER_ERROR })
+                }
+            },
+        })
+    }
+
+    //admit, req與push之共同前段: 驗證占位與上限; 回傳null表示已回應拒絕, 否則回傳占位物件
+    //名額計入執行中(inflight)與回覆外送中(replies)之請求, 至回覆外送落定才釋放: 對端不回ack時外送量、計時器與編碼位元組之總量有界;
+    //同id已在inflight或其回覆尚在外送(replies)者為重複(protocol error並計違規), 不覆寫傳送中之回覆
+    function admit(st, env, ack, kind) {
+        if (st.inflight.has(env.id) || st.replies.has(env.id)) {
+            ack({ ok: false, code: ERR.PROTOCOL_ERROR })
+            st.viol.hit(ERR.PROTOCOL_ERROR)
+            return null
+        }
+        if (st.inflight.size + st.replies.size >= po.maxInflightPerConn) {
+            if (trace) {
+                trace('over-budget', { scope: 'inflight' })
+            }
+            ack({ ok: false, code: ERR.TOO_MANY_PENDING })
+            return null
+        }
+        let hold = { done: false, cancelled: false, kind }
+        st.inflight.set(env.id, hold) //驗證期間先占位(計入上限; cancel可標記)
+        return hold
+    }
+
+    //verifyThen, 以該請求之authorization驗證, 通過才執行next(占位物件仍在inflight, 由next負責釋放或沿用); 其餘釋放占位並依序回應
+    function verifyThen(st, env, ack, hold, apiType, next) {
+        let authorization = typeof env.authorization === 'string' ? env.authorization : ''
+        checkConn({ apiType, authorization, query: st.query, headers: st.headers, address: st.address })
+            .then((ok) => guard(st, () => {
+                if (!st.alive) {
+                    //驗證結果晚於連線結束或停止: 丟棄(不回ack、不派發)
+                    if (trace) {
+                        trace('verify-late', {})
+                    }
+                    return
+                }
+                if (!ok || hold.cancelled) {
+                    if (st.inflight.get(env.id) === hold) {
+                        st.inflight.delete(env.id)
+                    }
+                    ack(ok ? { ok: true } : { ok: false, code: ERR.PERMISSION_DENIED })
+                    return
+                }
+                next()
+            }))
+    }
+
+    //handleEnvelope
+    function handleEnvelope(st, env, ack) {
+        if (env.t === 'req') {
+            if (typeof env.func !== 'string' || env.func === '') {
+                ack({ ok: false, code: ERR.INVALID_FUNC })
+                return
+            }
+            let hold = admit(st, env, ack, 'req')
+            if (hold === null) {
+                return
+            }
+            verifyThen(st, env, ack, hold, 'execute', () => {
+                //占位全程保留於inflight(其後之cancel標記於其上); ack為轉接層之回呼, 可同步重入(交付cancel、結束連線), 故回ack後重查才派發
+                ack({ ok: true })
+                if (!st.alive || hold.cancelled) {
+                    if (st.inflight.get(env.id) === hold) {
+                        st.inflight.delete(env.id)
+                    }
+                    return
+                }
+                dispatchExecute(st, env, hold)
+            })
+            return
+        }
+        if (env.t === 'push') {
+            let mode = env.mode
+            if (mode !== 'broadcast' &amp;&amp; mode !== 'deliver') {
+                ack({ ok: false, code: ERR.PROTOCOL_ERROR })
+                st.viol.hit(ERR.PROTOCOL_ERROR)
+                return
+            }
+            let hold = admit(st, env, ack, 'push')
+            if (hold === null) {
+                return
+            }
+            verifyThen(st, env, ack, hold, 'push', () => {
+                if (st.inflight.get(env.id) === hold) {
+                    st.inflight.delete(env.id)
+                }
+                emitSafeD(diagAuth(env.authorization), 'clientPush', env.data, Object.freeze({ clientId: st.id, address: st.address, mode }))
+                ack({ ok: true })
+            })
+            return
+        }
+        if (env.t === 'cancel') {
+            st.asm.drop(env.id)
+            let rec = st.inflight.get(env.id)
+            if (rec) {
+                rec.cancelled = true
+            }
+            let h = st.replies.get(env.id)
+            if (h) {
+                h.cancel('cancelled') //回覆傳送中者停止送出後續片
+                if (trace) {
+                    trace('reply-dropped', { id: env.id })
+                }
+            }
+            ack({ ok: true })
+            return
+        }
+        //res、err 不由客戶端送出
+        ack({ ok: false, code: ERR.PROTOCOL_ERROR })
+        st.viol.hit(ERR.PROTOCOL_ERROR)
+    }
+
+    //handleChunk
+    function handleChunk(st, meta, payload, ack) {
+        if (typeof ack !== 'function') {
+            st.viol.hit(ERR.PROTOCOL_ERROR)
+            return
+        }
+        let ackSafe = (r) => {
+            try {
+                let v = ack(r)
+                if (v &amp;&amp; typeof v.catch === 'function') {
+                    v.catch(() => {})
+                }
+            }
+            catch (err) {}
+        }
+        if (!st.ready) {
+            //hello前收到資料片
+            ackSafe({ ok: false, code: ERR.PROTOCOL_ERROR })
+            emitError(ERR.PROTOCOL_ERROR)
+            dropConn(st, ERR.PROTOCOL_ERROR)
+            return
+        }
+        //meta(遠端輸入)只取一次快照, 組裝器與其後之關聯比對用同一份(取值器每次回不同值者不致使兩處各見一值)
+        let sm = isPlainObj(meta) ? snapKeys(meta, ['id', 'seq', 'total']) : meta
+        let r = st.asm.push(sm, payload)
+        if (!r.ok) {
+            ackSafe({ ok: false, code: r.code })
+            if (r.violation) {
+                st.viol.hit(r.code)
+            }
+            return
+        }
+        if (!r.done) {
+            ackSafe({ ok: true })
+            return
+        }
+        let env = decodeEnvelope(r.bytes)
+        let mid = sm.id
+        //封套id須與片段id相同(同一筆關聯id); cancel之封套id為其目標id, 不在此限
+        if (env === null || (env.t !== 'cancel' &amp;&amp; env.id !== mid)) {
+            ackSafe({ ok: false, code: ERR.PROTOCOL_ERROR })
+            st.viol.hit(ERR.PROTOCOL_ERROR)
+            return
+        }
+        handleEnvelope(st, env, ackSafe)
+    }
+
+    //becomeReady, 握手通過: 送伺服端hello並發connChange; hello送出時同步失敗者(對端不會收到)不公告, 結束該連線
+    function becomeReady(st) {
+        kit.clearT(st.helloTimer)
+        st.helloTimer = null
+        st.ready = true
+        if (!sendControl(st.conn, { t: 'hello', ...hello() })) {
+            st.ready = false
+            dropConn(st, ERR.DISCONNECTED, true)
+            return
+        }
+        emitSafe('connChange', connIds())
+    }
+
+    /**
+     * 登錄一條傳輸連線, 回傳其處理器
+     *
+     * 未驗證模式(預設): 起hello計時(ackTimeoutMs), 收到合格之客戶端hello(onHello)後以checkConn({ apiType: 'connect', ... })驗證, 通過才送伺服端hello並發connChange; hello前收到資料片、hello逾時、版本不合者以對應之固定詞彙關閉連線
+     * 已驗證模式(opt.verified為true): 傳輸於連線建立前已完成驗證, 直接送hello並發connChange
+     * 停止中(stopSessions後)則conn.close('disconnected by server')並回傳空處理器
+     *
+     * @memberof WConvercr
+     * @function attach
+     * @param {Object} conn 輸入傳輸連線物件(成員見createServerSession)
+     * @param {Object} [opt] 輸入設定物件
+     * @param {Boolean} [opt.verified=false] 輸入傳輸是否已完成連線驗證
+     * @returns {Object} 回傳{ onHello(h), onChunk(meta, bytes, ack), onViolation(), onClose() }(onViolation計一次協定違規, 累計3次以'protocol error'結束連線); conn不合時同步拋錯invalid conn: ...; opt給了而非一般物件、或opt.verified給了而非布林時同步拋錯invalid opt: ...
+     */
+    function attach(conn, opt) {
+        let noop = { onHello: () => {}, onChunk: () => {}, onViolation: () => {}, onClose: () => {} }
+        if (!okConn(conn, ['sendChunk', 'sendControl', 'close'])) {
+            throw new Error('invalid conn: must have sendChunk, sendControl and close functions')
+        }
+        let c = snapKeys(conn, ['id', 'address', 'query', 'headers', 'peerChunkBytes'])
+        if (typeof c.id !== 'string' || c.id === '') {
+            throw new Error('invalid conn.id: must be a non-empty string')
+        }
+        let verified = false //true會略過握手驗證, 故給了而非布林者拋錯
+        if (opt !== undefined &amp;&amp; opt !== null) {
+            if (!isPlainObj(opt)) {
+                throw new Error('invalid opt: must be a plain object')
+            }
+            let v = snapKeys(opt, ['verified']).verified
+            if (v !== undefined &amp;&amp; typeof v !== 'boolean') {
+                throw new Error('invalid opt.verified: must be a boolean')
+            }
+            verified = v === true
+        }
+        if (stopping) {
+            closeConn(conn, ERR.DISCONNECTED_BY_SERVER)
+            return noop
+        }
+        if (states.has(c.id)) {
+            closeConn(conn, ERR.PROTOCOL_ERROR)
+            return noop
+        }
+        let st = {
+            conn,
+            id: c.id,
+            address: typeof c.address === 'string' ? c.address : '',
+            query: c.query,
+            headers: c.headers,
+            peer: isChunkBytes(c.peerChunkBytes) ? c.peerChunkBytes : po.chunkBytes,
+            asm: asm.open(c.id),
+            viol: null,
+            inflight: new Map(),
+            sends: new Set(),
+            replies: new Map(), //id -> 傳送中之回覆(供cancel停止)
+            alive: true,
+            ready: false,
+            helloSeen: false,
+            helloTimer: null,
+        }
+        st.viol = kit.makeViolator(() => {
+            if (st.alive) {
+                emitError(ERR.PROTOCOL_ERROR)
+                dropConn(st, ERR.PROTOCOL_ERROR)
+            }
+        })
+        states.set(c.id, st)
+
+        if (verified) {
+            becomeReady(st)
+        }
+        else {
+            st.helloTimer = kit.setT(po.ackTimeoutMs, () => {
+                st.helloTimer = null
+                if (!st.alive || st.ready) {
+                    return
+                }
+                if (trace) {
+                    trace('hello-timeout', {})
+                }
+                emitError(ERR.PROTOCOL_ERROR)
+                dropConn(st, ERR.PROTOCOL_ERROR, true) //握手逾時: 已交給傳輸之位元組無從收回, 優先terminate(轉接層可映射為異常中斷, 使對端重連)
+            })
+        }
+
+        return {
+            onHello: (h) => guard(st, () => {
+                if (!st.alive || st.helloSeen || st.ready || stopping) {
+                    return
+                }
+                st.helloSeen = true
+                let s = isPlainObj(h) ? snapKeys(h, ['v', 'authorization', 'chunkBytes']) : null
+                if (s === null || s.v !== PROTOCOL_VERSION || (s.chunkBytes !== undefined &amp;&amp; !isChunkBytes(s.chunkBytes))) {
+                    emitError(ERR.PROTOCOL_VERSION_MISMATCH)
+                    dropConn(st, ERR.PROTOCOL_VERSION_MISMATCH)
+                    return
+                }
+                if (s.chunkBytes !== undefined) {
+                    st.peer = s.chunkBytes
+                }
+                checkConn({ apiType: 'connect', authorization: s.authorization, query: st.query, headers: st.headers, address: st.address })
+                    .then((ok) => guard(st, () => {
+                        if (!st.alive || stopping) {
+                            //驗證結果晚於連線結束或停止: 丟棄(不送hello、不發事件)
+                            if (trace) {
+                                trace('verify-late', {})
+                            }
+                            return
+                        }
+                        if (!ok) {
+                            dropConn(st, ERR.PERMISSION_DENIED)
+                            return
+                        }
+                        becomeReady(st)
+                    }))
+            }),
+            onChunk: (meta, payload, ack) => guard(st, () => {
+                if (st.alive) {
+                    handleChunk(st, meta, payload, ack)
+                }
+            }),
+            onViolation: () => guard(st, () => {
+                if (st.alive) {
+                    st.viol.hit(ERR.PROTOCOL_ERROR)
+                }
+            }),
+            onClose: () => guard(st, () => teardown(st)),
+        }
+    }
+
+    //encodePush, 推送訊息之編碼與大小檢查
+    function encodePush(data, mode) {
+        let id = genID()
+        let enc = encodeEnvelope({ t: 'push', id, mode, data })
+        if (!enc.ok) {
+            emitError(ERR.INVALID_OUTPUT)
+            return { err: ERR.INVALID_OUTPUT }
+        }
+        if (enc.bytes.length > po.maxMessageBytes) {
+            return { err: ERR.MESSAGE_TOO_LARGE }
+        }
+        return { id, bytes: enc.bytes }
+    }
+
+    //pushTarget, 推送給一個連線(外送則數達maxInflightPerConn者reject 'server busy')
+    function pushOne(st, e, onAck) {
+        if (st.sends.size >= po.maxInflightPerConn) {
+            return Promise.reject(ERR.SERVER_BUSY)
+        }
+        return sendOf(st, e.id, e.bytes, onAck).promise
+    }
+
+    /**
+     * 對當下已通過握手之全部連線各送一次(資料只序列化一次)
+     *
+     * @memberof WConvercr
+     * @function pushAll
+     * @param {*} data 輸入資料(須可序列化)
+     * @param {Function} [cbProgress] 輸入進度回調({ prog, p, m }), prog為0～100整數(依ack計)、p為已確認之位元組數(各連線合計)、m為'upload'
+     * @returns {Promise} 回傳Promise, resolve{ total, ok, failed }(逾外送上限之連線計入failed); 停止中reject'disconnected'; 不可序列化reject'invalid output: must be serializable'; 過大reject'message too large'
+     */
+    function pushAll(data, cbProgress) {
+        if (stopping) {
+            return Promise.reject(ERR.DISCONNECTED)
+        }
+        let e = encodePush(data, 'broadcast')
+        if (e.err) {
+            return Promise.reject(e.err)
+        }
+        let sts = [...states.values()].filter((st) => st.alive &amp;&amp; st.ready)
+        let total = sts.length
+        if (total === 0) {
+            return Promise.resolve({ total: 0, ok: 0, failed: 0 })
+        }
+        let prog = kit.makeProgress(cbProgress)
+        let acked = new Array(total).fill(0)
+        let all = e.bytes.length * total
+        let ps = sts.map((st, i) => pushOne(st, e, (p) => {
+            acked[i] = p
+            if (prog) {
+                let sum = acked.reduce((a, x) => a + x, 0)
+                prog('upload', Math.floor(sum / all * 100), sum)
+            }
+        }))
+        return Promise.allSettled(ps).then((rs) => {
+            let ok = rs.filter((r) => r.status === 'fulfilled').length
+            return { total, ok, failed: total - ok }
+        })
+    }
+
+    /**
+     * 對單一連線送出
+     *
+     * @memberof WConvercr
+     * @function pushTo
+     * @param {String} clientId 輸入連線id(connIds、connChange、execute之ctx.clientId)
+     * @param {*} data 輸入資料(須可序列化)
+     * @param {Function} [cbProgress] 輸入進度回調({ prog, p, m })
+     * @returns {Promise} 回傳Promise, 全部片段ack即resolve undefined; 連線不存在、未通過握手、已斷或停止中reject'disconnected'; 逾外送上限reject'server busy'; 途中ack逾時reject'timeout'; 資料之錯誤同pushAll
+     */
+    function pushTo(clientId, data, cbProgress) {
+        let st = typeof clientId === 'string' ? states.get(clientId) : undefined
+        if (stopping || !st || !st.alive || !st.ready) {
+            return Promise.reject(ERR.DISCONNECTED)
+        }
+        let e = encodePush(data, 'deliver')
+        if (e.err) {
+            return Promise.reject(e.err)
+        }
+        let prog = kit.makeProgress(cbProgress)
+        return pushOne(st, e, prog ? (p, total) => prog('upload', total > 0 ? Math.floor(p / total * 100) : 100, p) : null).then(() => undefined)
+    }
+
+    /**
+     * 停止會期(冪等): 其後之attach被拒、checkConn一律false; 全部連線之組裝清空、外送以'disconnected'落定、inflight清空; 傳輸之拆除由轉接層負責
+     *
+     * @memberof WConvercr
+     * @function stopSessions
+     * @returns {undefined} 無回傳值
+     */
+    function stopSessions() {
+        if (stopping) {
+            return
+        }
+        stopping = true
+        let n = 0
+        for (let st of states.values()) {
+            n += st.inflight.size + st.sends.size
+        }
+        if (trace) {
+            trace('stop', { inflight: n })
+        }
+        for (let st of [...states.values()]) {
+            teardown(st)
+        }
+    }
+
+    /**
+     * 供轉接層發事件(逐一隔離監聽者; 監聽者失敗時記診斷並發error('listener threw'), error事件之監聽者失敗不再發error)
+     *
+     * @memberof WConvercr
+     * @function emit
+     * @param {String} name 輸入事件名稱(非空字串)
+     * @param {...*} args 輸入事件參數
+     * @returns {undefined} 無回傳值
+     */
+    function emit(name, ...args) {
+        if (typeof name !== 'string' || name === '') {
+            throw new Error('invalid name: must be a non-empty string')
+        }
+        emitSafe(name, ...args)
+    }
+
+    return { checkConn, hello, attach, pushAll, pushTo, connIds, stopSessions, emit }
+}
+
+
+export {
+    createServerSession
+}
+</code></pre>
+        </article>
+    </section>
+
+
+
+
+    
+    
+</div>
+
+<br class="clear">
+
+<footer>
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Tue Dec 15 2026 18:15:20 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+</footer>
+
+<script>prettyPrint();</script>
+<script src="scripts/polyfill.js"></script>
+<script src="scripts/linenumber.js"></script>
+
+
+
+</body>
+</html>

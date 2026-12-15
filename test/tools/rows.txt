@@ -1,0 +1,97 @@
+#行為表逐列清單: 每列一個編號「行為表(n)-k」與一句說明(以Tab分隔); n為公開函數之行為表編號、k為該表之列序(自1起)
+#每列至少有一個測試, 於測試檔內以註解「§7.3(n) 第 k 列」標明; 由test/tools/checkRows.mjs核對(清單內之列須有測試, 測試之標註須在清單內)
+#表: (1)authSecrets (2)toU8 (3)encodeEnvelope (4)decodeEnvelope (5)splitBytes (6)maxChunks (7)createAssembler/push (8)sendChunks (9)readSessionOpt (10)createServerSession (11)createClientSession
+行為表(1)-1	authSecrets: 'Bearer abcd' → [全文, 權杖]
+行為表(1)-2	authSecrets: 無空白而至少4字 → [全文]
+行為表(1)-3	authSecrets: 權杖不足4字或空字串 → []
+行為表(1)-4	authSecrets: 非字串 → [] 且不拋錯
+行為表(2)-1	toU8: Uint8Array(含Buffer)原物件回傳
+行為表(2)-2	toU8: ArrayBuffer → 其Uint8Array視圖
+行為表(2)-3	toU8: 其他值(字串、陣列、null、已撤銷之Proxy) → null 且不拋錯
+行為表(2)-4	toU8: 他realm之Uint8Array/ArrayBuffer接受, 已分離之ArrayBuffer → null
+行為表(3)-1	encodeEnvelope: 非空一般物件可序列化 → ok:true 且值之往返規則
+行為表(3)-2	encodeEnvelope: 空物件 → ok:false
+行為表(3)-3	encodeEnvelope: 含BigInt或循環參照 → ok:false
+行為表(3)-4	encodeEnvelope: 含不可讀值(拋錯之getter、已撤銷Proxy、get陷阱拋錯) → ok:false
+行為表(3)-5	encodeEnvelope: env非一般物件(含非空陣列) → 同步拋錯
+行為表(3)-6	encodeEnvelope: 序列化期間存取器或toJSON拋錯 → ok:false
+行為表(4)-1	decodeEnvelope: 合法封套 → 該物件
+行為表(4)-2	decodeEnvelope: 解不開、非物件、t非自有鍵或不在表內、id不合 → null
+行為表(4)-3	decodeEnvelope: bytes非Uint8Array → null
+行為表(5)-1	splitBytes: 依片長切成子視圖(不複製), 空位元組得[]
+行為表(5)-2	splitBytes: bytes非Uint8Array → 同步拋錯
+行為表(5)-3	splitBytes: chunkBytes非正安全整數(0、負、小數、NaN) → 同步拋錯
+行為表(6)-1	maxChunks: 兩者皆正安全整數 → ceil(max/chunk)
+行為表(6)-2	maxChunks: 任一非正安全整數 → 同步拋錯
+行為表(7)-1	assembler.push: meta非一般物件或id不合RE_ID → protocol error(違規)
+行為表(7)-2	assembler.push: seq/total非安全整數、total小於1、seq不在範圍 → protocol error(違規)
+行為表(7)-3	assembler.push: total超過片數上限 → message too large(違規)
+行為表(7)-4	assembler.push: 酬載型別不合、長度0或超過chunkBytes → protocol error(違規)
+行為表(7)-5	assembler.push: 首片seq不為0, 後續片total不同或seq非下一序號 → protocol error(違規)
+行為表(7)-6	assembler.push: 累計超過maxMessageBytes → message too large(違規)
+行為表(7)-7	assembler.push: 組裝中則數已達maxPendingPerConn或位元組超maxPendingBytesPerConn → too many pending(非違規)
+行為表(7)-8	assembler.push: 全體位元組超maxPendingBytesTotal → server busy(非違規)
+行為表(7)-9	assembler.push: 已拒收訊息之後續片回原碼(非違規), 條件、上限16片與64筆與重新開始
+行為表(7)-10	assembler.push: 單片合法 → done:true 與位元組複本
+行為表(7)-11	assembler.push: 多片中途 → done:false
+行為表(7)-12	assembler.push: 末片 → done:true, 該項移除
+行為表(7)-13	assembler.push: 首片起partialTtlMs未組完 → 丟棄、記拒收、onExpire、trace partial-expired
+行為表(7)-14	assembler.push: clear之後再push → protocol error(非違規)
+行為表(7)-15	assembler.push: 讀meta欄位或判酬載型時拋錯 → protocol error(違規)且不拋出
+行為表(8)-1	sendChunks: 全部片ack ok → resolve { total, bytes }
+行為表(8)-2	sendChunks: 某片ackTimeoutMs內無ack → reject timeout(trace ack-timeout)
+行為表(8)-3	sendChunks: emit回false或拋錯 → reject disconnected
+行為表(8)-4	sendChunks: ack為ok:false且code屬ACK_CODES → reject該code
+行為表(8)-5	sendChunks: ack非一般物件或code不屬ACK_CODES → reject protocol error
+行為表(8)-6	sendChunks: cancel(code) → reject該code, 其後之ack忽略
+行為表(8)-7	sendChunks: bytes長度0 → reject protocol error
+行為表(8)-8	sendChunks: 同一片ack多次呼叫只取第一次
+行為表(8)-9	sendChunks: onAck拋錯被隔離, 不影響結果
+行為表(8)-10	sendChunks: 落定之先後(同步ack優先、只認第一次落定、非布林回傳視為已送出、ack之getter拋錯)與兩種傳輸時序
+行為表(9)-1	readSessionOpt: strSplitLength已移除 → 同步拋錯
+行為表(9)-2	readSessionOpt: token(客戶端)已移除 → 同步拋錯
+行為表(9)-3	readSessionOpt: chunkBytes範圍與預設
+行為表(9)-4	readSessionOpt: maxMessageBytes範圍與預設
+行為表(9)-5	readSessionOpt: maxPendingPerConn範圍與預設
+行為表(9)-6	readSessionOpt: maxPendingBytesPerConn範圍與預設
+行為表(9)-7	readSessionOpt: window範圍與預設
+行為表(9)-8	readSessionOpt: ackTimeoutMs與partialTtlMs範圍與預設
+行為表(9)-9	readSessionOpt: onTrace與funLog為可用回呼
+行為表(9)-10	readSessionOpt: logDetail布林與預設
+行為表(9)-11	readSessionOpt: maxPendingBytesTotal(伺服端)範圍與預設
+行為表(9)-12	readSessionOpt: maxInflightPerConn(伺服端)範圍與預設
+行為表(9)-13	readSessionOpt: verifyConn(伺服端)未給/非函數(全拒＋errs)/讀取拋錯
+行為表(9)-14	readSessionOpt: getToken(客戶端)預設與無效
+行為表(9)-15	readSessionOpt: tokenType(客戶端)預設與無效(空字串與只有空白者視為未給, 用'Bearer')
+行為表(9)-16	readSessionOpt: timeout(客戶端)範圍與預設
+行為表(10)-1	ss.checkConn: 五分支(stopping、全拒、未給、嚴格true、拋錯或reject)與inp快照、檢查期間停止
+行為表(10)-2	ss.hello: 協定版2之{ v, chunkBytes, maxMessageBytes }
+行為表(10)-3	ss.attach: 握手順序、已驗證模式、停止中拒絕、conn成員契約(release、terminate、sendControl、peerChunkBytes)
+行為表(10)-4	ss.onChunk(組裝): 拒絕回ack與違規計次、未完ack ok、完成後解碼與封套id核對
+行為表(10)-5	ss.onChunk(req): func檢查、重複id(含回覆未落定者)、名額上限(執行中請求加未落定回覆, 至回覆外送落定才釋放)、占位後驗證、permission denied、關閉或取消後之處置
+行為表(10)-6	ss.派發execute: 0監聽者、frozen ctx、pm首次落定、全部監聽者失敗 → handler error
+行為表(10)-7	ss.回覆reply: 丟棄條件、不可序列化、遮罩、過大
+行為表(10)-8	ss.onChunk(push): mode檢查、占位驗證、clientPush後才ack、ctx含address
+行為表(10)-9	ss.onChunk(cancel): 丟棄組裝中、標記取消、停止回覆之送出、ack ok
+行為表(10)-10	ss.onChunk(res/err): protocol error與違規
+行為表(10)-11	ss.違規: 每連線累計3次關閉
+行為表(10)-12	ss.onClose: 組裝清空、外送以disconnected落定、inflight清空、connChange
+行為表(10)-13	ss.pushAll: stopping、不可序列化、過大、0連線、各送一次、外送上限
+行為表(10)-14	ss.pushTo: 無此連線、stopping、途中斷線、逾時、外送上限
+行為表(10)-15	ss.connIds: 在線連線id副本
+行為表(10)-16	ss.stopSessions: 冪等、全部落定、不殘留計時器
+行為表(10)-17	ss.emit: 隔離監聽者、error事件之監聽者拋錯不遞迴、觀察回呼內重入
+行為表(11)-1	cs.onConnect: 清本次連線狀態與起hello計時、逾時視同hello不合
+行為表(11)-2	cs.onHello: 合法建組裝槽並喚醒等待者、不合 → protocol version mismatch並永久關閉
+行為表(11)-3	cs.onChunk: 未收hello、組裝拒絕之落定與違規、封套分派(res、err、push)、未知id靜默丟棄
+行為表(11)-4	cs.onPartialExpired: 該呼叫reject partial expired
+行為表(11)-5	cs.onDisconnect: 恆為暫時中斷(已永久關閉而連線尚未收尾者改走永久關閉之收尾, 以終態原因落定)、在途以code落定、connClose之reason限固定表
+行為表(11)-6	cs.onDenied: 永久關閉為permission denied(已永久關閉者再呼叫、error監聽者內重入皆無作用)
+行為表(11)-7	cs.shutdown: 冪等、首個code為準、其後呼叫reject該code
+行為表(11)-8	cs.違規: 累計3次永久關閉
+行為表(11)-9	cs.execute: 參數與signal檢查、getToken、序列化、過大、送出失敗、取消、閒置逾時、成功值
+行為表(11)-10	cs.push: mode只讀一次與正規化、全部片段ack即resolve
+行為表(11)-11	cs.cbProgress: 不倒退、隔離拋錯與拒絕
+行為表(11)-12	cs.close: 恆resolve, 其後之呼叫reject closed
+行為表(11)-13	cs.排隊政策: 排隊者跨重連保留、在途者disconnected
+行為表(11)-14	cs.hello與cs.getAuthorization與cs.emit(擴充): 客戶端hello內容、取authorization、發事件
