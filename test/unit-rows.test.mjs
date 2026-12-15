@@ -50,7 +50,7 @@ describe('unit-rows', function() {
 
     it('checkDir: 本套件之行為表每一列皆有測試, 無多餘之標註, 清單無壞行', () => {
         let r = checkDir(TEST_DIR)
-        assert.strictEqual(r.total, 94, '清單列數(各表列數之和)')
+        assert.strictEqual(r.total, 95, '清單列數(各表列數之和)')
         assert.deepStrictEqual(r.missing, [], '缺測試之列')
         assert.deepStrictEqual(r.unknown, [], '不在清單之標註')
         assert.deepStrictEqual(r.bad, [], '清單壞行')

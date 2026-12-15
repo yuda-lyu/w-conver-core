@@ -5,6 +5,7 @@
 行為表(1)-2	authSecrets: 無空白而至少4字 → [全文]
 行為表(1)-3	authSecrets: 權杖不足4字或空字串 → []
 行為表(1)-4	authSecrets: 非字串 → [] 且不拋錯
+行為表(1)-5	authSecrets: 權杖內含空白(如tokenType為My Scheme) → 另列最後一個空白之後者(至少4字元), 回傳值去重
 行為表(2)-1	toU8: Uint8Array(含Buffer)原物件回傳
 行為表(2)-2	toU8: ArrayBuffer → 其Uint8Array視圖
 行為表(2)-3	toU8: 其他值(字串、陣列、null、已撤銷之Proxy) → null 且不拋錯

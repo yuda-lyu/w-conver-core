@@ -1,6 +1,6 @@
 {
   "name": "w-convercr",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "與傳輸無關之w-conver協定與會期核心",
   "main": "dist/w-convercr.umd.js",
   "dependencies": {

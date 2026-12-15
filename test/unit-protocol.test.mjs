@@ -275,12 +275,36 @@ describe('unit-protocol', function() {
             //前導空白: 第一個空白在索引0, 權杖為其後全部
             assert.deepStrictEqual(authSecrets(' abcd'), [' abcd', 'abcd'])
             //連續空白: 權杖含其後之空白(不把連續空白視為單一分隔)
-            assert.deepStrictEqual(authSecrets('Bearer  abcd'), ['Bearer  abcd', ' abcd'])
-            assert.deepStrictEqual(authSecrets('Bearer  xy78'), ['Bearer  xy78', ' xy78'])
+            //(另列最後一個空白之後者, G3: 'abcd'; 見下方〈權杖內含空白〉)
+            assert.deepStrictEqual(authSecrets('Bearer  abcd'), ['Bearer  abcd', ' abcd', 'abcd'])
+            assert.deepStrictEqual(authSecrets('Bearer  xy78'), ['Bearer  xy78', ' xy78', 'xy78'])
             //權杖含前導空白而其餘僅3字元: 權杖(含該空白)為4字元, 仍列為秘密
             assert.deepStrictEqual(authSecrets('Bearer  abc'), ['Bearer  abc', ' abc'])
             //權杖內含空白: 不再切分
             assert.deepStrictEqual(authSecrets('Basic ab cd ef'), ['Basic ab cd ef', 'ab cd ef'])
+        })
+
+        //§7.3(1) 第 5 列
+        it('G3: tokenType內含空白(如My Scheme): 另列最後一個空白之後者(單獨出現之權杖亦遮罩), 至少4字元, 回傳值去重', function() {
+            //全文、第一個空白之後者、最後一個空白之後者
+            assert.deepStrictEqual(authSecrets('My Scheme tok12345'), ['My Scheme tok12345', 'Scheme tok12345', 'tok12345'])
+            assert.deepStrictEqual(authSecrets('A B C D wxyz'), ['A B C D wxyz', 'B C D wxyz', 'wxyz'])
+            //最後一個空白之後不足4字元者不列(其餘照舊)
+            assert.deepStrictEqual(authSecrets('My Scheme abc'), ['My Scheme abc', 'Scheme abc'])
+            assert.deepStrictEqual(authSecrets('Basic ab cd ef'), ['Basic ab cd ef', 'ab cd ef'])
+            assert.deepStrictEqual(authSecrets('Basic abcd ef'), ['Basic abcd ef', 'abcd ef'])
+            //只有一個空白: 第一個與最後一個空白為同一處, 去重
+            assert.deepStrictEqual(authSecrets('Bearer abcd'), ['Bearer abcd', 'abcd'])
+            assert.deepStrictEqual(authSecrets(' abcd'), [' abcd', 'abcd'])
+            //無空白: 只有全文
+            assert.deepStrictEqual(authSecrets('abcdef'), ['abcdef'])
+            //結果不含重複項(全文、第一個空白之後者、最後一個空白之後者互異時才各列一次)
+            for (let s of ['My Scheme tok12345', 'Bearer  abcd', 'a b cdef', 'x  yyyy', 'Bearer abcd']) {
+                let r = authSecrets(s)
+                assert.strictEqual(new Set(r).size, r.length)
+            }
+            //前提(鑑別力): 此組輸入之最後一個空白之後者與第一個空白之後者確實不同
+            assert.notStrictEqual('Scheme tok12345', 'tok12345')
         })
 
         //§7.3(1) 第 1 列

@@ -27,14 +27,14 @@ import { snapKeys, isChunkBytes } from './_util.mjs'
  *
  * 握手期限: 核心於attach起算ackTimeoutMs, 逾時以terminate優先(無則close)結束連線並發error('protocol error'); 轉接層若自傳輸建立起另有握手期限(含升級前之階段), 應於其期限屆至時自行結束該傳輸並呼叫onClose()(核心之計時器隨之清除)
  *
- * 名額(每連線maxInflightPerConn): execute請求自收到起占用一個名額, 至其回覆之全部片段落定(獲ack、失敗、cancel停止或連線結束)才釋放, 即名額計入執行中與回覆外送中之請求(push無回覆, 至驗證通過並回ack即釋放); 對端不回ack時外送量、ack計時器與已編碼位元組之總量因而有界; 超額者ack'too many pending'(不計違規); 同id之請求於其執行中或回覆未落定時再來者ack'protocol error'並計違規(不覆寫傳送中之回覆); cancel只標記取消(遲到之回覆被丟棄)並停止傳送中之回覆, 不提早釋放仍在執行之處理之名額(名額計的是仍在執行之處理); 慢速連線上回覆尚未獲ack時之新請求會因占滿而得'too many pending'
- * 外送上限: 推送(pushAll、pushTo)於該連線之外送(含傳送中之回覆)達maxInflightPerConn時reject 'server busy'; 回覆不因外送上限被拒(其數量已受名額約束)
+ * 名額(每連線maxInflightPerConn): execute請求自收到起占用一個名額, 至其回覆之全部片段落定(獲ack、失敗、cancel停止或連線結束)才釋放, 即名額計入執行中與回覆外送中之請求(用戶端push無回覆, 至驗證通過即釋放: 先釋放名額, 再發clientPush並回ack); 對端不回ack時外送量、ack計時器與已編碼位元組之總量因而有界; 超額者ack'too many pending'(不計違規); 同id之請求於其執行中或回覆未落定時再來者ack'protocol error'並計違規(不覆寫傳送中之回覆); cancel只標記取消(遲到之回覆被丟棄)並停止傳送中之回覆, 不提早釋放仍在執行之處理之名額(名額計的是仍在執行之處理); 慢速連線上回覆尚未獲ack時之新請求會因占滿而得'too many pending'
+ * 外送上限: 推送(pushAll、pushTo)於該連線之外送(含傳送中之回覆)達maxInflightPerConn時reject 'server busy'; 回覆不因外送上限被拒(其數量已受名額約束); 外送之控制物件先登記(st.sends)再送第一片, 故於第一片送出之同步流程內(conn.sendChunk、trace回呼)重入pushTo、pushAll者所見之外送數已含該筆外送
  *
  * 全部計時器(組裝逾時、ack逾時、hello逾時)經o.timer(未給用全域計時器), 其觸發皆可由trace觀察; 連線關閉、落定或stopSessions後不殘留計時器
  * 監聽者、verifyConn、onTrace、funLog與conn之成員拋錯或回傳被拒絕之Promise時皆被隔離, 不會成為uncaughtException或unhandled rejection
  *
  * 身分驗證責任: 本套件不驗證權杖, 只於握手(apiType為'connect')與每則請求('execute'、'push')呼叫po.verifyConn, 嚴格回true(或resolve true)才放行; 未給verifyConn則全放行, 給了而無效則全拒絕; 使用方須自行完整驗證(權杖有效、使用者存在且啟用、部署方授權)
- * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(scope為'conn'、'total'或'inflight')、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'verify-late': {}(連線驗證或逐則驗證之結果晚於連線結束或停止而被丟棄)、'reply-dropped': { id }、'stop': { inflight }
+ * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(scope為'conn'、'total'、'inflight'或'sends'(推送逾外送上限); 後三者僅伺服端有)、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'verify-late': {}(連線驗證或逐則驗證之結果晚於連線結束或停止而被丟棄)、'reply-dropped': { id }、'stop': { inflight }(各連線之名額內請求數與外送中之推送與回覆數之總和)
  *
  * @memberof WConvercr
  * @param {Object} o 輸入設定物件
@@ -193,8 +193,10 @@ function createServerSession(o) {
     }
 
     //sendOf, 對一個連線送出一則訊息之全部片段; 片長取己方與對端之較小者; ack逾時者中斷該連線
-    function sendOf(st, id, bytes, onAck) {
-        let h = kit.startSend({
+    //控制物件先登記(st.sends, 及呼叫端之reg)再送第一片: 送第一片時(conn.sendChunk、trace)同步重入者(再推送、cancel、結束連線)所見之登記簿已含該外送,
+    //故不超過外送上限、cancel停得到該外送、teardown取消得到(不必於送出後補查連線是否仍有效)
+    function sendOf(st, id, bytes, onAck, reg) {
+        return kit.startSend({
             conn: st.conn,
             alive: () => st.alive,
             id,
@@ -206,15 +208,19 @@ function createServerSession(o) {
                     dropConn(st, ERR.TIMEOUT, true)
                 }
             },
+            register: (h) => {
+                if (!st.alive) {
+                    h.cancel(ERR.DISCONNECTED) //連線已結束(teardown已清空登記簿, 登記無意義): 以disconnected落定, 不送出
+                    return
+                }
+                st.sends.add(h)
+                let del = () => st.sends.delete(h)
+                h.promise.then(del, del)
+                if (reg) {
+                    reg(h)
+                }
+            },
         })
-        if (!st.alive) {
-            h.cancel(ERR.DISCONNECTED) //sendChunk之內同步結束了該連線(其時句柄尚未登記, teardown取消不到): 此處補取消, 不殘留ack計時器
-            return h
-        }
-        st.sends.add(h)
-        let del = () => st.sends.delete(h)
-        h.promise.then(del, del)
-        return h
     }
 
     //toRejectValue, pm.reject之值: 經maskDiagErr(以該請求之authorization為秘密), 不可序列化者為'handler error'
@@ -269,18 +275,19 @@ function createServerSession(o) {
             enc = encodeEnvelope({ t: 'res', id, state: 'error', msg: ERR.MESSAGE_TOO_LARGE })
         }
         //名額交棒: 請求之名額(inflight)交給外送中之回覆(replies), 至回覆之全部片段落定才釋放(admit以兩者之和計上限、兩者皆擋同id);
-        //先登錄回覆再釋放請求, 送出時(conn.sendChunk、trace)同步重入亦不見名額空出
-        let h = sendOf(st, id, enc.bytes, null)
-        st.replies.set(id, h)
-        if (st.inflight.get(id) === rec) {
-            st.inflight.delete(id)
-        }
-        let done = () => {
-            if (st.replies.get(id) === h) {
-                st.replies.delete(id)
+        //先登錄回覆再釋放請求, 且皆在送第一片之前(sendOf之reg): 送出時(conn.sendChunk、trace)同步重入不見名額空出, 同步交付之cancel停得到該回覆
+        sendOf(st, id, enc.bytes, null, (h) => {
+            st.replies.set(id, h)
+            if (st.inflight.get(id) === rec) {
+                st.inflight.delete(id)
             }
-        }
-        h.promise.then(done, done)
+            let done = () => {
+                if (st.replies.get(id) === h) {
+                    st.replies.delete(id)
+                }
+            }
+            h.promise.then(done, done)
+        })
     }
 
     //dispatchExecute, 逐一呼叫當下之監聽者、各自隔離; pm以第一次落定為準
@@ -644,6 +651,9 @@ function createServerSession(o) {
     //pushTarget, 推送給一個連線(外送則數達maxInflightPerConn者reject 'server busy')
     function pushOne(st, e, onAck) {
         if (st.sends.size >= po.maxInflightPerConn) {
+            if (trace) {
+                trace('over-budget', { scope: 'sends' })
+            }
             return Promise.reject(ERR.SERVER_BUSY)
         }
         return sendOf(st, e.id, e.bytes, onAck).promise

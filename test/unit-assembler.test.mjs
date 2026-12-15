@@ -66,6 +66,113 @@ function runVector(v) {
 
 describe('unit-assembler', function() {
 
+    //G2: 非末片(seq < total - 1)之長度須 ≥ min(chunkBytes, MIN_CHUNK_BYTES)(協定之最小片長; 送端之非末片恆為兩端chunkBytes之較小者,
+    //  兩端chunkBytes皆 ≥ MIN_CHUNK_BYTES), 末片不限; 片數上限與此下限共用同一個值, 故每連線可留之片段物件數有界
+    describe('G2: 非末片之長度下限(片段物件數之開銷計入預算)', function() {
+
+        let U = MIN_CHUNK_BYTES
+
+        function bigAsm(over = {}) {
+            return newAsm({ chunkBytes: 524288, maxMessageBytes: 4 * 1048576, maxPendingPerConn: 16, maxPendingBytesPerConn: 8 * 1048576, maxPendingBytesTotal: 64 * 1048576, ...over })
+        }
+
+        it('chunkBytes大於協定最小片長: 非末片為1位元組、MIN_CHUNK_BYTES減1 → protocol error(違規)並丟棄該訊息; 恰為MIN_CHUNK_BYTES者收下', function() {
+            for (let n of [1, 2, U - 1]) {
+                let { asm } = bigAsm()
+                let c = asm.open('A')
+                let r = c.push({ id: 'm', seq: 0, total: 3 }, new Uint8Array(n))
+                assert.deepStrictEqual(r, { ok: false, code: 'protocol error', violation: true })
+                assert.strictEqual(asm.size(), 0)
+                assert.strictEqual(asm.bytes(), 0)
+            }
+            let { asm } = bigAsm()
+            let c = asm.open('A')
+            assert.deepStrictEqual(c.push({ id: 'm', seq: 0, total: 3 }, new Uint8Array(U)), { ok: true, done: false })
+            assert.deepStrictEqual(c.push({ id: 'm', seq: 1, total: 3 }, new Uint8Array(U + 5)), { ok: true, done: false }) //大於下限之非末片亦可(送端片長為兩端較小者, 收端之chunkBytes為上限)
+            let r = c.push({ id: 'm', seq: 2, total: 3 }, new Uint8Array(1)) //末片不限(1位元組)
+            assert.strictEqual(r.ok && r.done, true)
+            assert.strictEqual(r.bytes.length, U + U + 5 + 1)
+        })
+
+        it('中途之非末片過短: 已收之片一併丟棄(位元組計帳歸零), 其後之片依已拒收規則回protocol error(不另計違規)', function() {
+            let { asm } = bigAsm()
+            let c = asm.open('A')
+            assert.strictEqual(c.push({ id: 'm', seq: 0, total: 4 }, new Uint8Array(U)).ok, true)
+            let r = c.push({ id: 'm', seq: 1, total: 4 }, new Uint8Array(7))
+            assert.deepStrictEqual(r, { ok: false, code: 'protocol error', violation: true })
+            assert.strictEqual(asm.size(), 0)
+            assert.strictEqual(asm.bytes(), 0)
+            assert.deepStrictEqual(c.push({ id: 'm', seq: 2, total: 4 }, new Uint8Array(U)), { ok: false, code: 'protocol error', violation: false })
+        })
+
+        it('緊鄰末片之非末片(seq為total減2)亦受下限約束(total為2、3、4): 過短者protocol error(違規)並丟棄該訊息', function() {
+            for (let total of [2, 3, 4]) {
+                let { asm } = bigAsm()
+                let c = asm.open('A')
+                for (let seq = 0; seq < total - 2; seq++) {
+                    assert.strictEqual(c.push({ id: 'm', seq, total }, new Uint8Array(U)).ok, true, `total=${total} seq=${seq}`)
+                }
+                let r = c.push({ id: 'm', seq: total - 2, total }, new Uint8Array(U - 1))
+                assert.deepStrictEqual(r, { ok: false, code: 'protocol error', violation: true }, `total=${total}`)
+                assert.strictEqual(asm.size(), 0, `total=${total}`)
+                assert.strictEqual(asm.bytes(), 0, `total=${total}`)
+            }
+        })
+
+        it('單片訊息(total為1)與末片不受下限約束', function() {
+            let { asm } = bigAsm()
+            let c = asm.open('A')
+            let r1 = c.push({ id: 'a', seq: 0, total: 1 }, new Uint8Array(1))
+            assert.strictEqual(r1.ok && r1.done, true)
+            c.push({ id: 'b', seq: 0, total: 2 }, new Uint8Array(U))
+            let r2 = c.push({ id: 'b', seq: 1, total: 2 }, new Uint8Array(1))
+            assert.strictEqual(r2.ok && r2.done, true)
+        })
+
+        it('chunkBytes小於協定最小片長(低階入口之小片長): 下限隨chunkBytes而小 → 非末片須恰為chunkBytes, 末片1～chunkBytes', function() {
+            let { asm } = newAsm() //chunkBytes為4
+            let c = asm.open('A')
+            assert.deepStrictEqual(c.push({ id: 'm', seq: 0, total: 3 }, new Uint8Array(3)), { ok: false, code: 'protocol error', violation: true })
+            assert.deepStrictEqual(c.push({ id: 'n', seq: 0, total: 3 }, new Uint8Array(4)), { ok: true, done: false })
+            assert.deepStrictEqual(c.push({ id: 'n', seq: 1, total: 3 }, new Uint8Array(4)), { ok: true, done: false })
+            let r = c.push({ id: 'n', seq: 2, total: 3 }, new Uint8Array(1))
+            assert.strictEqual(r.ok && r.done, true)
+            assert.strictEqual(r.bytes.length, 9)
+        })
+
+        it('片數上限與下限共用同一個值(min(chunkBytes, MIN_CHUNK_BYTES)): total超過ceil(maxMessageBytes / 下限) → message too large', function() {
+            let { asm } = bigAsm({ maxMessageBytes: 10 * U })
+            let c = asm.open('A')
+            assert.deepStrictEqual(c.push({ id: 'm', seq: 0, total: 11 }, new Uint8Array(U)), { ok: false, code: 'message too large', violation: true })
+            assert.strictEqual(c.push({ id: 'n', seq: 0, total: 10 }, new Uint8Array(U)).ok, true)
+        })
+
+        it('每連線可留之片段物件數: 組裝中者每片 ≥ 下限(末片尚未到), 故 ≤ floor(maxPendingBytesPerConn / 下限); 敵意送端之1位元組片一片也留不下', function() {
+            let perConn = 8 * U
+            let { asm } = bigAsm({ maxPendingBytesPerConn: perConn, maxPendingPerConn: 100, maxMessageBytes: 64 * U })
+            let c = asm.open('A')
+            //敵意: 以1位元組之非末片反覆送出(每則至多maxTotal片), 全數被拒收, 留下之物件數為0
+            for (let i = 0; i < 50; i++) {
+                let r = c.push({ id: `h${i}`, seq: 0, total: 64 }, new Uint8Array(1))
+                assert.strictEqual(r.ok, false)
+            }
+            assert.strictEqual(c.size(), 0)
+            assert.strictEqual(c.bytes(), 0)
+            //合法: 每片恰為下限, 收到超額為止, 留下之片段數(= 已收且未組完之片數)不超過perConn / U
+            let kept = 0
+            for (let i = 0; i < 100; i++) {
+                let r = c.push({ id: `g${i}`, seq: 0, total: 64 }, new Uint8Array(U))
+                if (!r.ok) {
+                    assert.strictEqual(r.code, 'too many pending')
+                    break
+                }
+                kept += 1
+            }
+            assert.strictEqual(kept, perConn / U)
+            assert.strictEqual(c.bytes(), perConn)
+        })
+    })
+
     describe('畸形片段向量', function() {
         for (let v of VECTORS) {
             //§7.3(7) 第 1 列
@@ -92,10 +199,10 @@ describe('unit-assembler', function() {
         let c = asm.open('A')
         for (let id of PROTO_NAMES) {
             assert.strictEqual(RE_ID.test(id), true)
-            let r0 = c.push({ id, seq: 0, total: 2 }, new Uint8Array([1, 2, 3]))
-            let r1 = c.push({ id, seq: 1, total: 2 }, new Uint8Array([4]))
+            let r0 = c.push({ id, seq: 0, total: 2 }, new Uint8Array([1, 2, 3, 4])) //非末片須恰為chunkBytes(4)
+            let r1 = c.push({ id, seq: 1, total: 2 }, new Uint8Array([5]))
             assert.strictEqual(r0.ok && !r0.done, true)
-            assert.deepStrictEqual(Array.from(r1.bytes), [1, 2, 3, 4])
+            assert.deepStrictEqual(Array.from(r1.bytes), [1, 2, 3, 4, 5])
         }
         assert.strictEqual(asm.size(), 0)
     })
@@ -123,11 +230,11 @@ describe('unit-assembler', function() {
         let { asm, traces } = newAsm()
         let a = asm.open('A')
         let bConn = asm.open('B')
-        a.push({ id: 'm1', seq: 0, total: 2 }, new Uint8Array(1))
-        a.push({ id: 'm2', seq: 0, total: 2 }, new Uint8Array(1))
-        let r = a.push({ id: 'm3', seq: 0, total: 2 }, new Uint8Array(1))
+        a.push({ id: 'm1', seq: 0, total: 2 }, new Uint8Array(4)) //多片之首片為非末片, 須恰為chunkBytes(4)
+        a.push({ id: 'm2', seq: 0, total: 2 }, new Uint8Array(4))
+        let r = a.push({ id: 'm3', seq: 0, total: 2 }, new Uint8Array(4))
         assert.deepStrictEqual(r, { ok: false, code: 'too many pending', violation: false })
-        assert.strictEqual(bConn.push({ id: 'm3', seq: 0, total: 2 }, new Uint8Array(1)).ok, true)
+        assert.strictEqual(bConn.push({ id: 'm3', seq: 0, total: 2 }, new Uint8Array(4)).ok, true)
         assert.strictEqual(traces.some((e) => e.type === 'over-budget' && e.scope === 'conn'), true)
     })
 
@@ -139,7 +246,7 @@ describe('unit-assembler', function() {
         let a = asm.open('A')
         assert.strictEqual(a.push({ id: 'm1', seq: 0, total: 2 }, new Uint8Array(4)).ok, true)
         //訊息數已滿, 位元組亦滿
-        assert.deepStrictEqual(a.push({ id: 'm2', seq: 0, total: 2 }, new Uint8Array(1)), { ok: false, code: 'too many pending', violation: false })
+        assert.deepStrictEqual(a.push({ id: 'm2', seq: 0, total: 2 }, new Uint8Array(4)), { ok: false, code: 'too many pending', violation: false })
         let r = a.push({ id: 's1', seq: 0, total: 1 }, new Uint8Array([5, 6, 7]))
         assert.strictEqual(r.ok, true)
         assert.strictEqual(r.done, true)
@@ -157,9 +264,11 @@ describe('unit-assembler', function() {
         let bConn = asm.open('B')
         assert.strictEqual(a.push({ id: 'x', seq: 0, total: 4 }, new Uint8Array(4)).ok, true)
         assert.strictEqual(a.push({ id: 'x', seq: 1, total: 4 }, new Uint8Array(4)).ok, true)
-        assert.deepStrictEqual(a.push({ id: 'y', seq: 0, total: 4 }, new Uint8Array(1)), { ok: false, code: 'too many pending', violation: false })
-        assert.strictEqual(bConn.push({ id: 'z', seq: 0, total: 4 }, new Uint8Array(4)).ok, true)
-        assert.deepStrictEqual(bConn.push({ id: 'z', seq: 1, total: 4 }, new Uint8Array(1)), { ok: false, code: 'server busy', violation: false })
+        //新訊息之首片為非末片(須恰4位元組): 連線8 + 4 > 8
+        assert.deepStrictEqual(a.push({ id: 'y', seq: 0, total: 4 }, new Uint8Array(4)), { ok: false, code: 'too many pending', violation: false })
+        assert.strictEqual(bConn.push({ id: 'z', seq: 0, total: 2 }, new Uint8Array(4)).ok, true) //全部12, 恰等於上限
+        //z之末片(1位元組, 末片不限): 連線B 5 ≤ 8, 全部13 > 12(多1位元組)
+        assert.deepStrictEqual(bConn.push({ id: 'z', seq: 1, total: 2 }, new Uint8Array(1)), { ok: false, code: 'server busy', violation: false })
         //觀察通知: 每連線位元組超量為scope conn, 全部連線位元組超量為scope total
         assert.deepStrictEqual(traces.filter((e) => e.type === 'over-budget'), [{ type: 'over-budget', scope: 'conn' }, { type: 'over-budget', scope: 'total' }])
         //被拒之訊息已丟棄、計帳一致
@@ -171,7 +280,7 @@ describe('unit-assembler', function() {
     it('首片起算partialTtlMs未組完 → 丟棄、onExpire、trace partial-expired; 未到期不丟', function() {
         let { asm, timer, expired, traces } = newAsm()
         let a = asm.open('A')
-        a.push({ id: 'p', seq: 0, total: 2 }, new Uint8Array(2))
+        a.push({ id: 'p', seq: 0, total: 2 }, new Uint8Array(4)) //非末片須恰為chunkBytes(4)
         timer.advance(CFG.partialTtlMs - 1)
         assert.strictEqual(asm.size(), 1)
         timer.advance(1)
@@ -187,33 +296,33 @@ describe('unit-assembler', function() {
     it('拒收後之後續片(送端視窗內已送出者): 回原碼、不計違規, 至多16片; 同id自seq 0重新開始可組; 取消(drop)後亦同', function() {
         let { asm } = newAsm()
         let a = asm.open('A')
-        //too many pending(非違規)之後續片
-        a.push({ id: 'k1', seq: 0, total: 3 }, new Uint8Array(1))
-        a.push({ id: 'k2', seq: 0, total: 3 }, new Uint8Array(1))
-        assert.deepStrictEqual(a.push({ id: 'k3', seq: 0, total: 3 }, new Uint8Array(1)), { ok: false, code: 'too many pending', violation: false })
-        assert.deepStrictEqual(a.push({ id: 'k3', seq: 1, total: 3 }, new Uint8Array(1)), { ok: false, code: 'too many pending', violation: false })
+        //too many pending(非違規)之後續片(非末片之酬載恆為chunkBytes之4位元組, 末片1位元組)
+        a.push({ id: 'k1', seq: 0, total: 3 }, new Uint8Array(4))
+        a.push({ id: 'k2', seq: 0, total: 3 }, new Uint8Array(4))
+        assert.deepStrictEqual(a.push({ id: 'k3', seq: 0, total: 3 }, new Uint8Array(4)), { ok: false, code: 'too many pending', violation: false })
+        assert.deepStrictEqual(a.push({ id: 'k3', seq: 1, total: 3 }, new Uint8Array(4)), { ok: false, code: 'too many pending', violation: false })
         assert.deepStrictEqual(a.push({ id: 'k3', seq: 2, total: 3 }, new Uint8Array(1)), { ok: false, code: 'too many pending', violation: false })
         a.drop('k1')
         a.drop('k2')
         //違規(total前後不一)之後續片: 首次計違規, 後續16片不計, 第17片起計違規
-        a.push({ id: 'v', seq: 0, total: 4 }, new Uint8Array(1))
-        assert.deepStrictEqual(a.push({ id: 'v', seq: 1, total: 3 }, new Uint8Array(1)), { ok: false, code: 'protocol error', violation: true })
+        a.push({ id: 'v', seq: 0, total: 4 }, new Uint8Array(4))
+        assert.deepStrictEqual(a.push({ id: 'v', seq: 1, total: 3 }, new Uint8Array(4)), { ok: false, code: 'protocol error', violation: true })
         for (let k = 0; k < 16; k++) {
-            assert.deepStrictEqual(a.push({ id: 'v', seq: 2, total: 4 }, new Uint8Array(1)), { ok: false, code: 'protocol error', violation: false }, `follow ${k}`)
+            assert.deepStrictEqual(a.push({ id: 'v', seq: 2, total: 4 }, new Uint8Array(4)), { ok: false, code: 'protocol error', violation: false }, `follow ${k}`)
         }
-        assert.deepStrictEqual(a.push({ id: 'v', seq: 2, total: 4 }, new Uint8Array(1)), { ok: false, code: 'protocol error', violation: true })
+        assert.deepStrictEqual(a.push({ id: 'v', seq: 2, total: 4 }, new Uint8Array(4)), { ok: false, code: 'protocol error', violation: true })
         //同id自seq 0重新開始 → 可組完
-        assert.strictEqual(a.push({ id: 'k3', seq: 0, total: 2 }, new Uint8Array(1)).ok, true)
-        assert.deepStrictEqual(a.push({ id: 'k3', seq: 1, total: 2 }, new Uint8Array([9])), { ok: true, done: true, bytes: new Uint8Array([0, 9]) })
+        assert.strictEqual(a.push({ id: 'k3', seq: 0, total: 2 }, new Uint8Array(4)).ok, true)
+        assert.deepStrictEqual(a.push({ id: 'k3', seq: 1, total: 2 }, new Uint8Array([9])), { ok: true, done: true, bytes: new Uint8Array([0, 0, 0, 0, 9]) })
         //取消(drop)組裝中者之後續片不計違規; drop不存在之id不記(其後之非0片仍為違規)
-        a.push({ id: 'c1', seq: 0, total: 3 }, new Uint8Array(1))
+        a.push({ id: 'c1', seq: 0, total: 3 }, new Uint8Array(4))
         a.drop('c1')
-        assert.strictEqual(a.push({ id: 'c1', seq: 1, total: 3 }, new Uint8Array(1)).violation, false)
+        assert.strictEqual(a.push({ id: 'c1', seq: 1, total: 3 }, new Uint8Array(4)).violation, false)
         a.drop('never')
-        assert.strictEqual(a.push({ id: 'never', seq: 1, total: 3 }, new Uint8Array(1)).violation, true)
+        assert.strictEqual(a.push({ id: 'never', seq: 1, total: 3 }, new Uint8Array(4)).violation, true)
         //他連線不繼承已拒收之記錄(跨連線續接仍為違規)
         let b = asm.open('B')
-        assert.strictEqual(b.push({ id: 'k3', seq: 1, total: 3 }, new Uint8Array(1)).violation, true)
+        assert.strictEqual(b.push({ id: 'k3', seq: 1, total: 3 }, new Uint8Array(4)).violation, true)
         assert.strictEqual(asm.size(), 0)
     })
 
@@ -221,12 +330,12 @@ describe('unit-assembler', function() {
     it('已拒收id之後續片須與原片數一致且seq < total才不計違規(畸形之後續片照常計違規)', function() {
         let { asm } = newAsm()
         let a = asm.open('A')
-        a.push({ id: 'k1', seq: 0, total: 3 }, new Uint8Array(1))
-        a.push({ id: 'k2', seq: 0, total: 3 }, new Uint8Array(1))
-        assert.deepStrictEqual(a.push({ id: 'k3', seq: 0, total: 3 }, new Uint8Array(1)), { ok: false, code: 'too many pending', violation: false })
+        a.push({ id: 'k1', seq: 0, total: 3 }, new Uint8Array(4)) //非末片須恰為chunkBytes(4)
+        a.push({ id: 'k2', seq: 0, total: 3 }, new Uint8Array(4))
+        assert.deepStrictEqual(a.push({ id: 'k3', seq: 0, total: 3 }, new Uint8Array(4)), { ok: false, code: 'too many pending', violation: false })
         //total 無效、與原片數不同、seq ≥ total → 不視為視窗內之後續片
         assert.strictEqual(a.push({ id: 'k3', seq: 1, total: 'x' }, new Uint8Array(1)).violation, true)
-        assert.strictEqual(a.push({ id: 'k3', seq: 1, total: 4 }, new Uint8Array(1)).violation, true)
+        assert.strictEqual(a.push({ id: 'k3', seq: 1, total: 4 }, new Uint8Array(4)).violation, true)
         assert.strictEqual(a.push({ id: 'k3', seq: 5, total: 3 }, new Uint8Array(1)).violation, true)
     })
 
@@ -256,7 +365,7 @@ describe('unit-assembler', function() {
     it('組完後計時器即清除(不殘留)', function() {
         let { asm, timer } = newAsm()
         let a = asm.open('A')
-        a.push({ id: 'q', seq: 0, total: 2 }, new Uint8Array(2))
+        a.push({ id: 'q', seq: 0, total: 2 }, new Uint8Array(4)) //非末片須恰為chunkBytes(4)
         assert.strictEqual(timer.pending(), 1)
         a.push({ id: 'q', seq: 1, total: 2 }, new Uint8Array(2))
         assert.strictEqual(timer.pending(), 0)
@@ -266,7 +375,10 @@ describe('unit-assembler', function() {
     it('連線clear → 該連線之Map、位元組與計時器清空, 其後之片一律拒絕', function() {
         let { asm, timer } = newAsm()
         let a = asm.open('A')
-        a.push({ id: 'r', seq: 0, total: 3 }, new Uint8Array(3))
+        assert.strictEqual(a.push({ id: 'r', seq: 0, total: 3 }, new Uint8Array(4)).ok, true) //非末片須恰為chunkBytes(4); 先確認確已入帳(clear才有東西可清)
+        assert.strictEqual(asm.size(), 1)
+        assert.strictEqual(asm.bytes(), 4)
+        assert.strictEqual(timer.pending(), 1)
         a.clear()
         assert.strictEqual(asm.size(), 0)
         assert.strictEqual(asm.bytes(), 0)
@@ -325,10 +437,10 @@ describe('unit-assembler', function() {
     it('已拒收id之後續片: seq非整數或seq等於total → 違規', function() {
         let { asm } = newAsm()
         let a = asm.open('A')
-        a.push({ id: 'k1', seq: 0, total: 3 }, new Uint8Array(1))
-        a.push({ id: 'k2', seq: 0, total: 3 }, new Uint8Array(1))
-        assert.strictEqual(a.push({ id: 'k3', seq: 0, total: 3 }, new Uint8Array(1)).code, 'too many pending')
-        assert.deepStrictEqual(a.push({ id: 'k3', seq: 1.5, total: 3 }, new Uint8Array(1)), { ok: false, code: 'protocol error', violation: true })
+        a.push({ id: 'k1', seq: 0, total: 3 }, new Uint8Array(4)) //非末片須恰為chunkBytes(4)
+        a.push({ id: 'k2', seq: 0, total: 3 }, new Uint8Array(4))
+        assert.strictEqual(a.push({ id: 'k3', seq: 0, total: 3 }, new Uint8Array(4)).code, 'too many pending')
+        assert.deepStrictEqual(a.push({ id: 'k3', seq: 1.5, total: 3 }, new Uint8Array(4)), { ok: false, code: 'protocol error', violation: true })
         assert.deepStrictEqual(a.push({ id: 'k3', seq: 3, total: 3 }, new Uint8Array(1)), { ok: false, code: 'protocol error', violation: true })
         //seq < total 之後續片仍不計違規(記錄仍在; 每次拒絕皆以當次之碼重記)
         assert.deepStrictEqual(a.push({ id: 'k3', seq: 2, total: 3 }, new Uint8Array(1)), { ok: false, code: 'protocol error', violation: false })
@@ -339,11 +451,11 @@ describe('unit-assembler', function() {
     it('已拒收id以單片重新送達後, 舊之拒收記錄即失效(其後之非0片計違規)', function() {
         let { asm } = newAsm()
         let a = asm.open('A')
-        a.push({ id: 'k1', seq: 0, total: 3 }, new Uint8Array(1))
-        a.push({ id: 'k2', seq: 0, total: 3 }, new Uint8Array(1))
-        assert.strictEqual(a.push({ id: 'k3', seq: 0, total: 3 }, new Uint8Array(1)).code, 'too many pending')
+        a.push({ id: 'k1', seq: 0, total: 3 }, new Uint8Array(4)) //非末片須恰為chunkBytes(4)
+        a.push({ id: 'k2', seq: 0, total: 3 }, new Uint8Array(4))
+        assert.strictEqual(a.push({ id: 'k3', seq: 0, total: 3 }, new Uint8Array(4)).code, 'too many pending')
         assert.strictEqual(a.push({ id: 'k3', seq: 0, total: 1 }, new Uint8Array([4])).done, true)
-        assert.deepStrictEqual(a.push({ id: 'k3', seq: 1, total: 3 }, new Uint8Array(1)), { ok: false, code: 'protocol error', violation: true })
+        assert.deepStrictEqual(a.push({ id: 'k3', seq: 1, total: 3 }, new Uint8Array(4)), { ok: false, code: 'protocol error', violation: true })
     })
 
     //§7.3(7) 第 9 列
@@ -369,9 +481,9 @@ describe('unit-assembler', function() {
     it('連線之size、bytes、has反映組裝中之狀態', function() {
         let { asm } = newAsm()
         let a = asm.open('A')
-        a.push({ id: 'h', seq: 0, total: 3 }, new Uint8Array(3))
+        a.push({ id: 'h', seq: 0, total: 3 }, new Uint8Array(4)) //非末片須恰為chunkBytes(4)
         assert.strictEqual(a.size(), 1)
-        assert.strictEqual(a.bytes(), 3)
+        assert.strictEqual(a.bytes(), 4)
         assert.strictEqual(a.has('h'), true)
         assert.strictEqual(a.has('x'), false)
         a.drop('h')
@@ -385,7 +497,7 @@ describe('unit-assembler', function() {
         //規格: opt.timer 為選配, 預設為全域計時器
         let asm = createAssembler({ ...CFG })
         let a = asm.open('A')
-        assert.deepStrictEqual(a.push({ id: 'g', seq: 0, total: 2 }, new Uint8Array(1)), { ok: true, done: false })
+        assert.deepStrictEqual(a.push({ id: 'g', seq: 0, total: 2 }, new Uint8Array(4)), { ok: true, done: false }) //非末片須恰為chunkBytes(4)
         a.clear()
         let s = sendChunks({
             id: 'g',
@@ -406,12 +518,12 @@ describe('unit-assembler', function() {
     it('酬載接受Uint8Array、Buffer、ArrayBuffer, 組出之位元組為複本(不持有傳輸層緩衝)', function() {
         let { asm } = newAsm()
         let a = asm.open('A')
-        let src = Buffer.from([7, 8])
-        a.push({ id: 's', seq: 0, total: 3 }, src)
+        let src = Buffer.from([7, 8, 9, 10]) //非末片須恰為chunkBytes(4)
+        assert.strictEqual(a.push({ id: 's', seq: 0, total: 3 }, src).ok, true)
         src[0] = 99
-        a.push({ id: 's', seq: 1, total: 3 }, new Uint8Array([9]).buffer)
-        let r = a.push({ id: 's', seq: 2, total: 3 }, new Uint8Array([10]))
-        assert.deepStrictEqual(Array.from(r.bytes), [7, 8, 9, 10])
+        assert.strictEqual(a.push({ id: 's', seq: 1, total: 3 }, new Uint8Array([11, 12, 13, 14]).buffer).ok, true)
+        let r = a.push({ id: 's', seq: 2, total: 3 }, new Uint8Array([15]))
+        assert.deepStrictEqual(Array.from(r.bytes), [7, 8, 9, 10, 11, 12, 13, 14, 15])
     })
 
     describe('封套與切片', function() {
@@ -787,16 +899,17 @@ describe('unit-assembler', function() {
             //邊界之內: total=1之seq 0; total=4之末片seq 3
             assert.strictEqual(a.push({ id: 'ok1', seq: 0, total: 1 }, mkp(1)).done, true)
             for (let seq = 0; seq < 3; seq++) {
-                assert.deepStrictEqual(a.push({ id: 'ok4', seq, total: 4 }, mkp(1, seq)), { ok: true, done: false })
+                assert.deepStrictEqual(a.push({ id: 'ok4', seq, total: 4 }, mkp(4, seq)), { ok: true, done: false }) //非末片須恰為chunkBytes(4)
             }
-            let last = a.push({ id: 'ok4', seq: 3, total: 4 }, mkp(1, 3))
-            assert.deepStrictEqual(last, { ok: true, done: true, bytes: cat(mkp(1, 0), mkp(1, 1), mkp(1, 2), mkp(1, 3)) })
+            let last = a.push({ id: 'ok4', seq: 3, total: 4 }, mkp(1, 3)) //末片1位元組
+            assert.deepStrictEqual(last, { ok: true, done: true, bytes: cat(mkp(4, 0), mkp(4, 1), mkp(4, 2), mkp(1, 3)) })
         })
 
         //§7.3(7) 第 3 列
         it('total恰等於片數上限可收、上限+1即message too large(違規): 上限以 min(chunkBytes, 16384) 計(收端片長大於、小於協定最小片長兩側)', function() {
             let big = { maxPendingBytesPerConn: 1e6, maxPendingBytesTotal: 1e6, maxPendingPerConn: 10 }
-            //[over, 上限T]: chunkBytes 4 → ceil(16/4)=4; chunkBytes 16384 → ceil(16385/16384)=2; chunkBytes 100000 > 16384 → ceil(40000/16384)=3; chunkBytes 1 → 3
+            //[over, 上限T]: chunkBytes 4 → ceil(16/4)=4; chunkBytes 16384 → ceil(16385/16384)=2; chunkBytes 100000 > 16384 → ceil(40000/16384)=3; chunkBytes 1 → 3; chunkBytes 5 → ceil(17/5)=4
+            //非末片須 ≥ min(chunkBytes, 16384)(下稱mc, 逐片取mc位元組), 末片1位元組: 組出之位元組數為 (T - 1) * mc + 1, 皆不超過maxMessageBytes(16385之案恰等於)
             let cfgs = [
                 [{ chunkBytes: 4, maxMessageBytes: 16 }, 4],
                 [{ chunkBytes: 16384, maxMessageBytes: 16385 }, 2],
@@ -806,17 +919,18 @@ describe('unit-assembler', function() {
             ]
             for (let [over, T] of cfgs) {
                 let label = `chunkBytes=${over.chunkBytes} maxMessageBytes=${over.maxMessageBytes}`
+                let mc = Math.min(over.chunkBytes, MIN_CHUNK_BYTES)
                 let { asm } = newAsm({ ...big, ...over })
                 let a = asm.open('A')
                 //total = T: 可收, 逐片組完
                 for (let seq = 0; seq < T - 1; seq++) {
-                    assert.deepStrictEqual(a.push({ id: 'in', seq, total: T }, mkp(1, seq)), { ok: true, done: false }, `${label} seq=${seq}`)
+                    assert.deepStrictEqual(a.push({ id: 'in', seq, total: T }, mkp(mc, seq)), { ok: true, done: false }, `${label} seq=${seq}`)
                 }
                 let r = a.push({ id: 'in', seq: T - 1, total: T }, mkp(1, T - 1))
                 assert.strictEqual(r.done, true, label)
-                assert.strictEqual(r.bytes.length, T, label)
-                //total = T + 1: 拒收(違規)
-                assert.deepStrictEqual(a.push({ id: 'out', seq: 0, total: T + 1 }, mkp(1)), MTL, label)
+                assert.strictEqual(r.bytes.length, (T - 1) * mc + 1, label)
+                //total = T + 1: 拒收(違規)(首片本身合法, 只因片數超過上限)
+                assert.deepStrictEqual(a.push({ id: 'out', seq: 0, total: T + 1 }, mkp(mc)), MTL, label)
                 assert.strictEqual(asm.size(), 0, label)
             }
             //極大之total亦為message too large(不拋錯、不配置)
@@ -887,10 +1001,12 @@ describe('unit-assembler', function() {
         it('首片seq ≠ 0、後續片之total與首片不同、seq ≠ 下一序號(重複、跳號、回頭) → protocol error(違規)並丟棄已收之片段; 同id可自seq 0重新開始', function() {
             let { asm, timer } = newAsm()
             let a = asm.open('A')
+            //酬載長度: 非末片(seq < total - 1)須恰為chunkBytes(4)位元組, 末片2位元組(使被拒之原因只在片序而非片長)
+            let plen = (seq, total) => seq < total - 1 ? 4 : 2
             //首片非0
             for (let [seq, total] of [[1, 2], [1, 4], [3, 4], [2, 3]]) {
                 let fid = `f${seq}-${total}` //各案用不同之id(先前之拒收記錄不影響本案)
-                assert.deepStrictEqual(a.push({ id: fid, seq, total }, mkp(2)), PE, `首片 seq=${seq} total=${total}`)
+                assert.deepStrictEqual(a.push({ id: fid, seq, total }, mkp(plen(seq, total))), PE, `首片 seq=${seq} total=${total}`)
                 assert.strictEqual(a.has(fid), false)
             }
             //後續片: [名稱, 依序送入之 [seq, total]]; 前面各片皆通過, 末片為違規
@@ -906,7 +1022,7 @@ describe('unit-assembler', function() {
             cases.forEach(([name, feeds], i) => {
                 let id = 'c' + i
                 feeds.forEach(([seq, total], j) => {
-                    let r = a.push({ id, seq, total }, mkp(2, j))
+                    let r = a.push({ id, seq, total }, mkp(plen(seq, total), j))
                     if (j < feeds.length - 1) {
                         assert.deepStrictEqual(r, { ok: true, done: false }, `${name} 第${j}片`)
                     }
@@ -920,8 +1036,8 @@ describe('unit-assembler', function() {
                 assert.strictEqual(timer.pending(), 0, name)
             })
             //丟棄後同id自seq 0重新開始, 可完整組成(內容不含被丟棄之片段)
-            assert.deepStrictEqual(a.push({ id: 'c0', seq: 0, total: 2 }, mkp(3, 50)), { ok: true, done: false })
-            assert.deepStrictEqual(a.push({ id: 'c0', seq: 1, total: 2 }, mkp(2, 60)), { ok: true, done: true, bytes: cat(mkp(3, 50), mkp(2, 60)) })
+            assert.deepStrictEqual(a.push({ id: 'c0', seq: 0, total: 2 }, mkp(4, 50)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'c0', seq: 1, total: 2 }, mkp(2, 60)), { ok: true, done: true, bytes: cat(mkp(4, 50), mkp(2, 60)) })
         })
 
         //§7.3(7) 第 6 列
@@ -944,29 +1060,30 @@ describe('unit-assembler', function() {
         it('組裝中則數: 恰達maxPendingPerConn時再一則多片訊息之首片 → too many pending(不計違規、不入帳); 續收既有訊息、單片、完成、drop、逾時之後額度即釋出', function() {
             let { asm, timer, traces } = newAsm() //maxPendingPerConn 2
             let a = asm.open('A')
-            assert.deepStrictEqual(a.push({ id: 'm1', seq: 0, total: 3 }, mkp(2)), { ok: true, done: false })
-            assert.deepStrictEqual(a.push({ id: 'm2', seq: 0, total: 3 }, mkp(2)), { ok: true, done: false }) //恰達上限
-            assert.deepStrictEqual(a.push({ id: 'm3', seq: 0, total: 3 }, mkp(2)), TMP)
+            //多片之非末片須恰為chunkBytes(4)位元組, 末片2位元組
+            assert.deepStrictEqual(a.push({ id: 'm1', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'm2', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false }) //恰達上限
+            assert.deepStrictEqual(a.push({ id: 'm3', seq: 0, total: 3 }, mkp(4)), TMP)
             assert.strictEqual(a.size(), 2)
-            assert.strictEqual(a.bytes(), 4)
+            assert.strictEqual(a.bytes(), 8)
             assert.strictEqual(a.has('m3'), false)
             //續收既有訊息不受則數上限約束
-            assert.deepStrictEqual(a.push({ id: 'm1', seq: 1, total: 3 }, mkp(2)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'm1', seq: 1, total: 3 }, mkp(4)), { ok: true, done: false })
             //單片不占額度
             assert.strictEqual(a.push({ id: 's1', seq: 0, total: 1 }, mkp(1)).done, true)
             assert.strictEqual(a.size(), 2)
             //完成者讓出額度
             assert.strictEqual(a.push({ id: 'm1', seq: 2, total: 3 }, mkp(2)).done, true)
-            assert.deepStrictEqual(a.push({ id: 'm3', seq: 0, total: 3 }, mkp(2)), { ok: true, done: false }) //被拒過之id自seq 0重新開始
-            assert.deepStrictEqual(a.push({ id: 'm4', seq: 0, total: 3 }, mkp(2)), TMP)
+            assert.deepStrictEqual(a.push({ id: 'm3', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false }) //被拒過之id自seq 0重新開始
+            assert.deepStrictEqual(a.push({ id: 'm4', seq: 0, total: 3 }, mkp(4)), TMP)
             //drop讓出額度
             a.drop('m2')
-            assert.deepStrictEqual(a.push({ id: 'm4', seq: 0, total: 3 }, mkp(2)), { ok: true, done: false })
-            assert.deepStrictEqual(a.push({ id: 'm5', seq: 0, total: 3 }, mkp(2)), TMP)
+            assert.deepStrictEqual(a.push({ id: 'm4', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'm5', seq: 0, total: 3 }, mkp(4)), TMP)
             //逾時讓出額度
             timer.advance(CFG.partialTtlMs)
             assert.strictEqual(a.size(), 0)
-            assert.deepStrictEqual(a.push({ id: 'm5', seq: 0, total: 3 }, mkp(2)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'm5', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false })
             //每次被拒皆有一筆觀察通知(scope conn)
             assert.deepStrictEqual(traces.filter((e) => e.type === 'over-budget'), [
                 { type: 'over-budget', scope: 'conn' }, { type: 'over-budget', scope: 'conn' }, { type: 'over-budget', scope: 'conn' }
@@ -974,27 +1091,28 @@ describe('unit-assembler', function() {
             //上限為1: 恰1則可入
             let one = newAsm({ maxPendingPerConn: 1 })
             let b = one.asm.open('B')
-            assert.deepStrictEqual(b.push({ id: 'x', seq: 0, total: 2 }, mkp(1)), { ok: true, done: false })
-            assert.deepStrictEqual(b.push({ id: 'y', seq: 0, total: 2 }, mkp(1)), TMP)
+            assert.deepStrictEqual(b.push({ id: 'x', seq: 0, total: 2 }, mkp(4)), { ok: true, done: false })
+            assert.deepStrictEqual(b.push({ id: 'y', seq: 0, total: 2 }, mkp(4)), TMP)
         })
 
         //§7.3(7) 第 7 列
         it('組裝中位元組: 恰等於maxPendingBytesPerConn可收、多1位元組 → too many pending(不計違規), 被拒之訊息整則丟棄, 位元組計帳歸還', function() {
             let { asm, traces } = newAsm({ maxPendingBytesPerConn: 8, maxPendingBytesTotal: 1000, maxPendingPerConn: 10 })
             let a = asm.open('A')
-            assert.deepStrictEqual(a.push({ id: 'x', seq: 0, total: 4 }, mkp(4)), { ok: true, done: false }) //連線4
+            //非末片須恰為chunkBytes(4)位元組, 末片1～4位元組: 「多1位元組」只能由末片(1位元組)達成, 新訊息之首片(非末片)至少多4位元組
+            assert.deepStrictEqual(a.push({ id: 'x', seq: 0, total: 2 }, mkp(4)), { ok: true, done: false }) //連線4
             assert.deepStrictEqual(a.push({ id: 'y', seq: 0, total: 4 }, mkp(4)), { ok: true, done: false }) //連線8, 恰等於上限
             assert.strictEqual(a.bytes(), 8)
-            //x之第二片多1位元組(9 > 8): 拒絕, x整則丟棄
-            assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 4 }, mkp(1)), TMP)
+            //x之末片1位元組多1位元組(9 > 8): 拒絕, x整則丟棄
+            assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 2 }, mkp(1)), TMP)
             assert.strictEqual(a.has('x'), false)
             assert.strictEqual(a.bytes(), 4)
             assert.strictEqual(asm.bytes(), 4)
             //y續收4位元組: 4+4=8 恰等於上限, 可收
             assert.deepStrictEqual(a.push({ id: 'y', seq: 1, total: 4 }, mkp(4, 4)), { ok: true, done: false })
             assert.strictEqual(a.bytes(), 8)
-            //新訊息之首片1位元組(9 > 8): 拒絕
-            assert.deepStrictEqual(a.push({ id: 'z', seq: 0, total: 2 }, mkp(1)), TMP)
+            //新訊息之首片4位元組(12 > 8): 拒絕
+            assert.deepStrictEqual(a.push({ id: 'z', seq: 0, total: 2 }, mkp(4)), TMP)
             assert.strictEqual(a.size(), 1)
             assert.deepStrictEqual(traces.filter((e) => e.type === 'over-budget'), [{ type: 'over-budget', scope: 'conn' }, { type: 'over-budget', scope: 'conn' }])
         })
@@ -1006,57 +1124,59 @@ describe('unit-assembler', function() {
             let a = asm.open('A')
             let b = asm.open('B')
             let c = asm.open('C')
+            //非末片須恰為chunkBytes(4)位元組, 末片1～4位元組: 「多1位元組」由末片(1位元組)達成(z、w皆為2片之訊息)
             assert.deepStrictEqual(a.push({ id: 'x', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false }) //全體4
             assert.deepStrictEqual(a.push({ id: 'y', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false }) //8
-            assert.deepStrictEqual(b.push({ id: 'z', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false }) //12, 恰等於上限
+            assert.deepStrictEqual(b.push({ id: 'z', seq: 0, total: 2 }, mkp(4)), { ok: true, done: false }) //12, 恰等於上限
             assert.strictEqual(asm.bytes(), 12)
-            assert.deepStrictEqual(b.push({ id: 'z', seq: 1, total: 3 }, mkp(1)), { ok: false, code: 'server busy', violation: false }) //13 > 12
+            assert.deepStrictEqual(b.push({ id: 'z', seq: 1, total: 2 }, mkp(1)), { ok: false, code: 'server busy', violation: false }) //13 > 12
             assert.strictEqual(b.has('z'), false)
             assert.strictEqual(asm.bytes(), 8)
             //歸還後他連線可補到恰等於上限
-            assert.deepStrictEqual(c.push({ id: 'w', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false })
+            assert.deepStrictEqual(c.push({ id: 'w', seq: 0, total: 2 }, mkp(4)), { ok: true, done: false })
             assert.strictEqual(asm.bytes(), 12)
-            assert.deepStrictEqual(c.push({ id: 'w', seq: 1, total: 3 }, mkp(1)), { ok: false, code: 'server busy', violation: false })
+            assert.deepStrictEqual(c.push({ id: 'w', seq: 1, total: 2 }, mkp(1)), { ok: false, code: 'server busy', violation: false })
             assert.strictEqual(asm.bytes(), 8)
             assert.deepStrictEqual(traces.filter((e) => e.type === 'over-budget'), [{ type: 'over-budget', scope: 'total' }, { type: 'over-budget', scope: 'total' }])
         })
 
         //§7.3(7) 第 9 列
         it('已拒收訊息之後續片回原碼且非違規: message too large、too many pending、server busy、partial expired、protocol error(取消與違規)各碼', function() {
+            //多片之非末片須恰為chunkBytes(4)位元組, 末片1位元組
             let kinds = [
                 ['message too large', 9, () => {
                     let a = newAsm().asm.open('A')
-                    assert.strictEqual(a.push({ id: 'k', seq: 0, total: 9 }, mkp(1)).code, 'message too large')
+                    assert.strictEqual(a.push({ id: 'k', seq: 0, total: 9 }, mkp(4)).code, 'message too large')
                     return a
                 }],
                 ['too many pending', 3, () => {
                     let a = newAsm({ maxPendingPerConn: 1 }).asm.open('A')
-                    a.push({ id: 'f', seq: 0, total: 3 }, mkp(1))
-                    assert.strictEqual(a.push({ id: 'k', seq: 0, total: 3 }, mkp(1)).code, 'too many pending')
+                    a.push({ id: 'f', seq: 0, total: 3 }, mkp(4))
+                    assert.strictEqual(a.push({ id: 'k', seq: 0, total: 3 }, mkp(4)).code, 'too many pending')
                     return a
                 }],
                 ['server busy', 3, () => {
                     let a = newAsm({ maxPendingBytesTotal: 4, maxPendingBytesPerConn: 100 }).asm.open('A')
                     a.push({ id: 'f', seq: 0, total: 3 }, mkp(4))
-                    assert.strictEqual(a.push({ id: 'k', seq: 0, total: 3 }, mkp(1)).code, 'server busy')
+                    assert.strictEqual(a.push({ id: 'k', seq: 0, total: 3 }, mkp(4)).code, 'server busy')
                     return a
                 }],
                 ['partial expired', 3, () => {
                     let h = newAsm()
                     let a = h.asm.open('A')
-                    a.push({ id: 'k', seq: 0, total: 3 }, mkp(1))
+                    a.push({ id: 'k', seq: 0, total: 3 }, mkp(4))
                     h.timer.advance(CFG.partialTtlMs)
                     return a
                 }],
                 ['protocol error', 3, () => { //取消(drop)
                     let a = newAsm().asm.open('A')
-                    a.push({ id: 'k', seq: 0, total: 3 }, mkp(1))
+                    a.push({ id: 'k', seq: 0, total: 3 }, mkp(4))
                     a.drop('k')
                     return a
                 }],
                 ['protocol error', 3, () => { //違規(跳號)
                     let a = newAsm().asm.open('A')
-                    a.push({ id: 'k', seq: 0, total: 3 }, mkp(1))
+                    a.push({ id: 'k', seq: 0, total: 3 }, mkp(4))
                     assert.deepStrictEqual(a.push({ id: 'k', seq: 2, total: 3 }, mkp(1)), PE)
                     return a
                 }]
@@ -1066,7 +1186,7 @@ describe('unit-assembler', function() {
                 let size0 = a.size()
                 let bytes0 = a.bytes()
                 for (let seq of [1, total - 1]) {
-                    assert.deepStrictEqual(a.push({ id: 'k', seq, total }, mkp(1)), { ok: false, code, violation: false }, `案${i} ${code} seq=${seq}`)
+                    assert.deepStrictEqual(a.push({ id: 'k', seq, total }, mkp(seq < total - 1 ? 4 : 1)), { ok: false, code, violation: false }, `案${i} ${code} seq=${seq}`)
                 }
                 //後續片不入帳(組裝中之則數與位元組不變)
                 assert.strictEqual(a.size(), size0, `案${i}`)
@@ -1187,9 +1307,9 @@ describe('unit-assembler', function() {
             let a = asm.open('A')
             //多片: 拒收(total 9) → 新首片(total 3)通過 → 依序組完
             assert.deepStrictEqual(a.push({ id: 'k', seq: 0, total: 9 }, mkp(1)), MTL)
-            assert.deepStrictEqual(a.push({ id: 'k', seq: 0, total: 3 }, mkp(2, 0)), { ok: true, done: false })
-            assert.deepStrictEqual(a.push({ id: 'k', seq: 1, total: 3 }, mkp(2, 10)), { ok: true, done: false }) //組裝中之後續片依組裝檢查, 不回舊記錄之碼
-            assert.deepStrictEqual(a.push({ id: 'k', seq: 2, total: 3 }, mkp(2, 20)), { ok: true, done: true, bytes: cat(mkp(2, 0), mkp(2, 10), mkp(2, 20)) })
+            assert.deepStrictEqual(a.push({ id: 'k', seq: 0, total: 3 }, mkp(4, 0)), { ok: true, done: false }) //非末片須恰為chunkBytes(4)位元組
+            assert.deepStrictEqual(a.push({ id: 'k', seq: 1, total: 3 }, mkp(4, 10)), { ok: true, done: false }) //組裝中之後續片依組裝檢查, 不回舊記錄之碼
+            assert.deepStrictEqual(a.push({ id: 'k', seq: 2, total: 3 }, mkp(2, 20)), { ok: true, done: true, bytes: cat(mkp(4, 0), mkp(4, 10), mkp(2, 20)) })
             //記錄已刪: 以舊記錄之total 9送來之遲到片重新檢查而計違規(記錄若仍在會回舊碼、不計違規)
             assert.deepStrictEqual(a.push({ id: 'k', seq: 1, total: 9 }, mkp(1)), MTL)
             //單片: 同樣
@@ -1202,20 +1322,22 @@ describe('unit-assembler', function() {
         it('drop(id): 組裝中者以protocol error記一筆(其後續片回該碼且不計違規, total須相同), 並釋放位元組與計時器; 無此組裝項(未知、已完成)者不記', function() {
             let { asm, timer } = newAsm()
             let a = asm.open('A')
-            a.push({ id: 'c', seq: 0, total: 3 }, mkp(3))
+            //多片之非末片須恰為chunkBytes(4)位元組, 末片1～4位元組
+            a.push({ id: 'c', seq: 0, total: 3 }, mkp(4))
             assert.strictEqual(timer.pending(), 1)
+            assert.strictEqual(a.bytes(), 4) //確已入帳(drop才有東西可釋放)
             a.drop('c')
             assert.strictEqual(a.size(), 0)
             assert.strictEqual(a.bytes(), 0)
             assert.strictEqual(asm.bytes(), 0)
             assert.strictEqual(timer.pending(), 0)
-            assert.deepStrictEqual(a.push({ id: 'c', seq: 1, total: 3 }, mkp(1)), NV)
-            assert.deepStrictEqual(a.push({ id: 'c', seq: 1, total: 4 }, mkp(1)), PE) //total不同 → 重新檢查
+            assert.deepStrictEqual(a.push({ id: 'c', seq: 1, total: 3 }, mkp(4)), NV)
+            assert.deepStrictEqual(a.push({ id: 'c', seq: 1, total: 4 }, mkp(4)), PE) //total不同 → 重新檢查
             //未知之id: 不記
             a.drop('never')
-            assert.deepStrictEqual(a.push({ id: 'never', seq: 1, total: 3 }, mkp(1)), PE)
+            assert.deepStrictEqual(a.push({ id: 'never', seq: 1, total: 3 }, mkp(4)), PE)
             //已完成者: 已無組裝項, drop不記
-            a.push({ id: 'd', seq: 0, total: 2 }, mkp(2))
+            a.push({ id: 'd', seq: 0, total: 2 }, mkp(4))
             assert.strictEqual(a.push({ id: 'd', seq: 1, total: 2 }, mkp(2)).done, true)
             a.drop('d')
             assert.deepStrictEqual(a.push({ id: 'd', seq: 1, total: 2 }, mkp(1)), PE)
@@ -1263,17 +1385,17 @@ describe('unit-assembler', function() {
             assert.deepStrictEqual(r, { ok: true, done: false })
             assert.deepStrictEqual(Object.keys(r).sort(), ['done', 'ok'])
             assert.deepStrictEqual(rec.sets, [CFG.partialTtlMs])
-            assert.deepStrictEqual(a.push({ id: 'm', seq: 1, total: 4 }, mkp(3)), { ok: true, done: false })
-            assert.deepStrictEqual(a.push({ id: 'm', seq: 2, total: 4 }, mkp(2)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'm', seq: 1, total: 4 }, mkp(4, 1)), { ok: true, done: false }) //非末片須恰為chunkBytes(4)位元組
+            assert.deepStrictEqual(a.push({ id: 'm', seq: 2, total: 4 }, mkp(4, 2)), { ok: true, done: false })
             assert.deepStrictEqual(rec.sets, [CFG.partialTtlMs])
             assert.strictEqual(rec.pending(), 1)
             assert.strictEqual(a.has('m'), true)
             assert.strictEqual(a.size(), 1)
-            assert.strictEqual(a.bytes(), 9)
+            assert.strictEqual(a.bytes(), 12)
             assert.strictEqual(asm.size(), 1)
-            assert.strictEqual(asm.bytes(), 9)
-            //他則訊息之首片各起自己之計時器
-            a.push({ id: 'n', seq: 0, total: 2 }, mkp(1))
+            assert.strictEqual(asm.bytes(), 12)
+            //他則訊息之首片各起自己之計時器(連線12 + 4 = 16, 恰等於maxPendingBytesPerConn)
+            a.push({ id: 'n', seq: 0, total: 2 }, mkp(4))
             assert.deepStrictEqual(rec.sets, [CFG.partialTtlMs, CFG.partialTtlMs])
             assert.strictEqual(rec.pending(), 2)
         })
@@ -1282,7 +1404,7 @@ describe('unit-assembler', function() {
         it('末片 → { ok:true, done:true, bytes } 恰此三鍵: bytes為各片依序串接(片長不一、內容逐筆相異)之複本; 該項移除(has、size、bytes、計時器歸零); 同id可再送一則新訊息', function() {
             let { asm, timer } = newAsm()
             let a = asm.open('A')
-            let pieces = [mkp(4, 0), mkp(3, 40), mkp(4, 80), mkp(1, 120)]
+            let pieces = [mkp(4, 0), mkp(4, 40), mkp(4, 80), mkp(1, 120)] //非末片須恰為chunkBytes(4)位元組, 末片1位元組(片長仍不一)
             let want = cat(...pieces)
             for (let i = 0; i < 3; i++) {
                 assert.deepStrictEqual(a.push({ id: 'f', seq: i, total: 4 }, pieces[i]), { ok: true, done: false })
@@ -1293,7 +1415,7 @@ describe('unit-assembler', function() {
             let r = a.push({ id: 'f', seq: 3, total: 4 }, last)
             assert.deepStrictEqual(Object.keys(r).sort(), ['bytes', 'done', 'ok'])
             assert.deepStrictEqual(r, { ok: true, done: true, bytes: want })
-            assert.strictEqual(r.bytes.length, 12)
+            assert.strictEqual(r.bytes.length, 13)
             assert.strictEqual(a.has('f'), false)
             assert.strictEqual(a.size(), 0)
             assert.strictEqual(a.bytes(), 0)
@@ -1301,8 +1423,8 @@ describe('unit-assembler', function() {
             assert.strictEqual(asm.bytes(), 0)
             assert.strictEqual(timer.pending(), 0)
             //同id再送一則新訊息: 內容不混入前一則
-            assert.deepStrictEqual(a.push({ id: 'f', seq: 0, total: 2 }, mkp(2, 5)), { ok: true, done: false })
-            assert.deepStrictEqual(a.push({ id: 'f', seq: 1, total: 2 }, mkp(1, 9)), { ok: true, done: true, bytes: cat(mkp(2, 5), mkp(1, 9)) })
+            assert.deepStrictEqual(a.push({ id: 'f', seq: 0, total: 2 }, mkp(4, 5)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'f', seq: 1, total: 2 }, mkp(1, 9)), { ok: true, done: true, bytes: cat(mkp(4, 5), mkp(1, 9)) })
         })
 
         //§7.3(7) 第 13 列
@@ -1318,10 +1440,10 @@ describe('unit-assembler', function() {
             })
             a = asm.open(keyA)
             let b = asm.open(7)
-            a.push({ id: 'x', seq: 0, total: 3 }, mkp(2)) //t=0
+            a.push({ id: 'x', seq: 0, total: 3 }, mkp(4)) //t=0(非末片須恰為chunkBytes(4)位元組)
             timer.advance(900)
-            assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(2)), { ok: true, done: false }) //t=900之後續片不重置計時
-            b.push({ id: 'y', seq: 0, total: 3 }, mkp(3)) //t=900, 到期於1900
+            assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(4)), { ok: true, done: false }) //t=900之後續片不重置計時
+            b.push({ id: 'y', seq: 0, total: 3 }, mkp(4)) //t=900, 到期於1900
             timer.advance(99) //t=999
             assert.strictEqual(a.has('x'), true)
             assert.deepStrictEqual(calls, [])
@@ -1331,9 +1453,9 @@ describe('unit-assembler', function() {
             assert.strictEqual(calls[0].id, 'x')
             assert.strictEqual(calls[0].has, false) //呼叫時已移除
             assert.strictEqual(calls[0].size, 1) //僅餘y
-            assert.strictEqual(calls[0].bytes, 3)
+            assert.strictEqual(calls[0].bytes, 4)
             assert.strictEqual(b.has('y'), true)
-            assert.strictEqual(asm.bytes(), 3)
+            assert.strictEqual(asm.bytes(), 4)
             timer.advance(899) //t=1899
             assert.strictEqual(calls.length, 1)
             timer.advance(1) //t=1900: y到期
@@ -1349,17 +1471,17 @@ describe('unit-assembler', function() {
         it('逾時丟棄後記為已拒收(partial expired): 其後之後續片回partial expired且不計違規; trace partial-expired之欄位恰為 { id }', function() {
             let { asm, timer, traces, expired } = newAsm()
             let a = asm.open('A')
-            a.push({ id: 'p', seq: 0, total: 3 }, mkp(2))
-            a.push({ id: 'q', seq: 0, total: 3 }, mkp(2))
+            a.push({ id: 'p', seq: 0, total: 3 }, mkp(4)) //非末片須恰為chunkBytes(4)位元組
+            a.push({ id: 'q', seq: 0, total: 3 }, mkp(4))
             timer.advance(CFG.partialTtlMs)
             assert.deepStrictEqual(expired, [['A', 'p'], ['A', 'q']])
             assert.deepStrictEqual(traces.filter((e) => e.type === 'partial-expired'), [{ type: 'partial-expired', id: 'p' }, { type: 'partial-expired', id: 'q' }])
             for (let id of ['p', 'q']) {
-                assert.deepStrictEqual(a.push({ id, seq: 1, total: 3 }, mkp(1)), { ok: false, code: 'partial expired', violation: false })
-                assert.deepStrictEqual(a.push({ id, seq: 1, total: 4 }, mkp(1)), PE) //total不同: 重新檢查
+                assert.deepStrictEqual(a.push({ id, seq: 1, total: 3 }, mkp(4)), { ok: false, code: 'partial expired', violation: false })
+                assert.deepStrictEqual(a.push({ id, seq: 1, total: 4 }, mkp(4)), PE) //total不同: 重新檢查
             }
             //逾時後同id自seq 0重新開始, 另起計時器且可組完
-            assert.deepStrictEqual(a.push({ id: 'p', seq: 0, total: 2 }, mkp(2, 5)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'p', seq: 0, total: 2 }, mkp(4, 5)), { ok: true, done: false })
             assert.strictEqual(timer.pending(), 1)
             assert.strictEqual(a.push({ id: 'p', seq: 1, total: 2 }, mkp(1, 6)).done, true)
             assert.strictEqual(timer.pending(), 0)
@@ -1373,19 +1495,20 @@ describe('unit-assembler', function() {
                 let a = asm.open('A')
                 a.push({ id: 's', seq: 0, total: 1 }, mkp(1))
                 assert.deepStrictEqual(rec.sets, [], `ms=${ms} 單片不起計時器`)
-                a.push({ id: 'm', seq: 0, total: 2 }, mkp(1))
+                //多片之非末片須恰為chunkBytes(4)位元組, 末片1位元組
+                a.push({ id: 'm', seq: 0, total: 2 }, mkp(4))
                 assert.deepStrictEqual(rec.sets, [ms])
                 assert.strictEqual(rec.pending(), 1)
                 a.push({ id: 'm', seq: 1, total: 2 }, mkp(1))
                 assert.strictEqual(rec.pending(), 0, '完成後清除')
-                a.push({ id: 'd', seq: 0, total: 2 }, mkp(1))
+                a.push({ id: 'd', seq: 0, total: 2 }, mkp(4))
                 a.drop('d')
                 assert.strictEqual(rec.pending(), 0, 'drop後清除')
-                a.push({ id: 'e', seq: 0, total: 3 }, mkp(1))
+                a.push({ id: 'e', seq: 0, total: 3 }, mkp(4))
                 a.push({ id: 'e', seq: 2, total: 3 }, mkp(1)) //違規丟棄
                 assert.strictEqual(rec.pending(), 0, '違規丟棄後清除')
-                a.push({ id: 'c1', seq: 0, total: 2 }, mkp(1))
-                a.push({ id: 'c2', seq: 0, total: 2 }, mkp(1))
+                a.push({ id: 'c1', seq: 0, total: 2 }, mkp(4))
+                a.push({ id: 'c2', seq: 0, total: 2 }, mkp(4))
                 assert.strictEqual(rec.pending(), 2)
                 a.clear()
                 assert.strictEqual(rec.pending(), 0, 'clear後清除')
@@ -1408,23 +1531,23 @@ describe('unit-assembler', function() {
                     }
                 })
                 let a = asm.open('A')
-                a.push({ id: 'x', seq: 0, total: 3 }, mkp(2))
-                a.push({ id: 'y', seq: 0, total: 3 }, mkp(2))
+                a.push({ id: 'x', seq: 0, total: 3 }, mkp(4)) //非末片須恰為chunkBytes(4)位元組
+                a.push({ id: 'y', seq: 0, total: 3 }, mkp(4))
                 timer.advance(CFG.partialTtlMs) //拋錯不得外洩至計時器之呼叫端
                 assert.strictEqual(n, 2, lab(v))
                 assert.strictEqual(asm.size(), 0, lab(v))
                 assert.deepStrictEqual(traces, [{ type: 'partial-expired', id: 'x' }, { type: 'partial-expired', id: 'y' }], lab(v))
-                assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(1)), { ok: false, code: 'partial expired', violation: false }, lab(v))
+                assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(4)), { ok: false, code: 'partial expired', violation: false }, lab(v))
                 assert.strictEqual(timer.pending(), 0)
             }
             for (let v of ['x', {}, 5, null, true]) {
                 let timer = createFakeTimer()
                 let asm = createAssembler({ ...CFG, timer, onExpire: v })
                 let a = asm.open('A')
-                a.push({ id: 'x', seq: 0, total: 3 }, mkp(2))
+                a.push({ id: 'x', seq: 0, total: 3 }, mkp(4))
                 timer.advance(CFG.partialTtlMs)
                 assert.strictEqual(asm.size(), 0, lab(v))
-                assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(1)), { ok: false, code: 'partial expired', violation: false }, lab(v))
+                assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(4)), { ok: false, code: 'partial expired', violation: false }, lab(v))
             }
         })
 
@@ -1462,11 +1585,11 @@ describe('unit-assembler', function() {
                         }
                     })
                     let a = asm.open('A')
-                    a.push({ id: 'x', seq: 0, total: 3 }, mkp(2))
+                    a.push({ id: 'x', seq: 0, total: 3 }, mkp(4)) //非末片須恰為chunkBytes(4)位元組
                     timer.advance(CFG.partialTtlMs)
                     assert.strictEqual(n, 1)
                     assert.strictEqual(asm.size(), 0)
-                    assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(1)), { ok: false, code: 'partial expired', violation: false })
+                    assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(4)), { ok: false, code: 'partial expired', violation: false })
                 }
             })
             assert.deepStrictEqual(got, [])
@@ -1476,12 +1599,14 @@ describe('unit-assembler', function() {
         it('clear之後再push一律 { ok:false, code:protocol error, violation:false }(合法與畸形輸入皆然、不計違規、不入帳、不起計時器); 重複clear、clear後drop無妨', function() {
             let { asm, timer } = newAsm()
             let a = asm.open('A')
-            a.push({ id: 'p', seq: 0, total: 3 }, mkp(3))
+            assert.strictEqual(a.push({ id: 'p', seq: 0, total: 3 }, mkp(4)).ok, true) //非末片須恰為chunkBytes(4)位元組; 先確認確已入帳(clear才有東西可清)
+            assert.strictEqual(asm.bytes(), 4)
+            assert.strictEqual(timer.pending(), 1)
             a.clear()
             let feeds = [
                 [{ id: 'q', seq: 0, total: 1 }, mkp(2)], //單片
-                [{ id: 'q', seq: 0, total: 3 }, mkp(2)], //多片首片
-                [{ id: 'p', seq: 1, total: 3 }, mkp(2)], //清掉之訊息之後續片
+                [{ id: 'q', seq: 0, total: 3 }, mkp(4)], //多片首片(合法)
+                [{ id: 'p', seq: 1, total: 3 }, mkp(4)], //清掉之訊息之後續片(合法)
                 [null, mkp(1)],
                 [{ id: 'a|b', seq: 0, total: 1 }, mkp(1)],
                 [{ id: 'q', seq: 0, total: 1 }, 'x'],
@@ -1510,7 +1635,8 @@ describe('unit-assembler', function() {
             let { asm, timer } = newAsm()
             let a = asm.open('A')
             a.push({ id: 'p', seq: 0, total: 9 }, mkp(1)) //拒收記錄(舊槽)
-            a.push({ id: 'q', seq: 0, total: 3 }, mkp(3)) //組裝項(舊槽)
+            a.push({ id: 'q', seq: 0, total: 3 }, mkp(4)) //組裝項(舊槽; 非末片須恰為chunkBytes(4)位元組)
+            assert.strictEqual(a.has('q'), true)
             assert.strictEqual(asm.connCount(), 1)
             a.clear()
             assert.strictEqual(asm.connCount(), 0)
@@ -1520,12 +1646,12 @@ describe('unit-assembler', function() {
             //新槽乾淨
             assert.strictEqual(b.has('q'), false)
             assert.strictEqual(b.size(), 0)
-            assert.deepStrictEqual(b.push({ id: 'q', seq: 1, total: 3 }, mkp(1)), PE) //舊槽之組裝項不延續
+            assert.deepStrictEqual(b.push({ id: 'q', seq: 1, total: 3 }, mkp(4)), PE) //舊槽之組裝項不延續
             assert.deepStrictEqual(b.push({ id: 'p', seq: 1, total: 9 }, mkp(1)), MTL) //舊槽之拒收記錄不延續(重新檢查而計違規)
             //新槽可完整組裝
-            assert.deepStrictEqual(b.push({ id: 'r', seq: 0, total: 2 }, mkp(2, 1)), { ok: true, done: false })
-            assert.strictEqual(asm.bytes(), 2)
-            assert.deepStrictEqual(b.push({ id: 'r', seq: 1, total: 2 }, mkp(2, 2)), { ok: true, done: true, bytes: cat(mkp(2, 1), mkp(2, 2)) })
+            assert.deepStrictEqual(b.push({ id: 'r', seq: 0, total: 2 }, mkp(4, 1)), { ok: true, done: false })
+            assert.strictEqual(asm.bytes(), 4)
+            assert.deepStrictEqual(b.push({ id: 'r', seq: 1, total: 2 }, mkp(2, 2)), { ok: true, done: true, bytes: cat(mkp(4, 1), mkp(2, 2)) })
             //舊槽仍關閉
             assert.deepStrictEqual(a.push({ id: 'r2', seq: 0, total: 1 }, mkp(1)), NV)
             assert.strictEqual(asm.size(), 0)
@@ -1578,8 +1704,9 @@ describe('unit-assembler', function() {
             assert.strictEqual(asm.bytes(), 0)
             assert.strictEqual(timer.pending(), 0)
             //id讀得到而seq讀取拋錯之片, 遇同id組裝中之訊息: 與其他違規相同, 該則整則丟棄(含計時器與位元組)
-            assert.deepStrictEqual(a.push({ id: 'g', seq: 0, total: 3 }, mkp(2)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'g', seq: 0, total: 3 }, mkp(4)), { ok: true, done: false }) //非末片須恰為chunkBytes(4)位元組
             assert.strictEqual(timer.pending(), 1)
+            assert.strictEqual(a.bytes(), 4) //確已入帳(其後之丟棄才有位元組可歸還)
             assert.deepStrictEqual(a.push(thrower('seq'), mkp(1)), PE)
             assert.strictEqual(a.has('g'), false)
             assert.strictEqual(a.bytes(), 0)
@@ -1701,42 +1828,43 @@ describe('unit-assembler', function() {
             let a = asm.open('A')
             let b = asm.open('B')
             assert.strictEqual(asm.connCount(), 2)
-            assert.deepStrictEqual(a.push({ id: 'x', seq: 0, total: 3 }, mkp(3, 0)), { ok: true, done: false })
-            assert.deepStrictEqual(b.push({ id: 'x', seq: 0, total: 2 }, mkp(2, 100)), { ok: true, done: false }) //total與A之x不同亦互不檢查
+            //多片之非末片須恰為chunkBytes(4)位元組, 末片1～4位元組
+            assert.deepStrictEqual(a.push({ id: 'x', seq: 0, total: 3 }, mkp(4, 0)), { ok: true, done: false })
+            assert.deepStrictEqual(b.push({ id: 'x', seq: 0, total: 2 }, mkp(4, 100)), { ok: true, done: false }) //total與A之x不同亦互不檢查
             assert.strictEqual(asm.size(), 2)
-            assert.strictEqual(asm.bytes(), 5)
-            assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(3, 10)), { ok: true, done: false })
+            assert.strictEqual(asm.bytes(), 8)
+            assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(4, 10)), { ok: true, done: false })
             //B完成其x: 內容只含B之片段
             let rb = b.push({ id: 'x', seq: 1, total: 2 }, mkp(1, 120))
-            assert.deepStrictEqual(rb, { ok: true, done: true, bytes: cat(mkp(2, 100), mkp(1, 120)) })
+            assert.deepStrictEqual(rb, { ok: true, done: true, bytes: cat(mkp(4, 100), mkp(1, 120)) })
             assert.strictEqual(a.has('x'), true)
             assert.strictEqual(b.has('x'), false)
             //B再開一則x; A之x因重複片被違規丟棄, 不影響B之x
-            assert.deepStrictEqual(b.push({ id: 'x', seq: 0, total: 2 }, mkp(2, 7)), { ok: true, done: false })
-            assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(1)), PE)
+            assert.deepStrictEqual(b.push({ id: 'x', seq: 0, total: 2 }, mkp(4, 7)), { ok: true, done: false })
+            assert.deepStrictEqual(a.push({ id: 'x', seq: 1, total: 3 }, mkp(4)), PE)
             assert.strictEqual(a.has('x'), false)
             assert.strictEqual(b.has('x'), true)
             //A之拒收記錄不使B之x之後續片被誤判: B之x繼續組裝
             assert.deepStrictEqual(a.push({ id: 'x', seq: 2, total: 3 }, mkp(1)), NV) //A之拒收記錄: 後續片不計違規
-            assert.deepStrictEqual(b.push({ id: 'x', seq: 1, total: 2 }, mkp(1, 9)), { ok: true, done: true, bytes: cat(mkp(2, 7), mkp(1, 9)) })
+            assert.deepStrictEqual(b.push({ id: 'x', seq: 1, total: 2 }, mkp(1, 9)), { ok: true, done: true, bytes: cat(mkp(4, 7), mkp(1, 9)) })
             //每連線上限各自計(maxPendingPerConn 2)
             for (let id of ['m1', 'm2']) {
-                assert.strictEqual(a.push({ id, seq: 0, total: 3 }, mkp(1)).ok, true)
+                assert.strictEqual(a.push({ id, seq: 0, total: 3 }, mkp(4)).ok, true)
             }
-            assert.deepStrictEqual(a.push({ id: 'm3', seq: 0, total: 3 }, mkp(1)), TMP)
+            assert.deepStrictEqual(a.push({ id: 'm3', seq: 0, total: 3 }, mkp(4)), TMP)
             for (let id of ['m1', 'm2']) {
-                assert.strictEqual(b.push({ id, seq: 0, total: 3 }, mkp(2)).ok, true) //B不受A之額度影響
+                assert.strictEqual(b.push({ id, seq: 0, total: 3 }, mkp(4)).ok, true) //B不受A之額度影響
             }
             assert.strictEqual(asm.size(), 4)
-            assert.strictEqual(asm.bytes(), 6)
+            assert.strictEqual(asm.bytes(), 16)
             //A clear: 只清A; B之項、位元組與計時器仍在
             a.clear()
             assert.strictEqual(asm.connCount(), 1)
             assert.strictEqual(asm.size(), 2)
-            assert.strictEqual(asm.bytes(), 4)
+            assert.strictEqual(asm.bytes(), 8)
             assert.strictEqual(b.size(), 2)
             assert.strictEqual(timer.pending(), 2)
-            assert.deepStrictEqual(b.push({ id: 'm1', seq: 1, total: 3 }, mkp(2, 1)), { ok: true, done: false })
+            assert.deepStrictEqual(b.push({ id: 'm1', seq: 1, total: 3 }, mkp(4, 1)), { ok: true, done: false })
             b.clear()
             assert.strictEqual(asm.connCount(), 0)
             assert.strictEqual(asm.size(), 0)
@@ -1802,7 +1930,7 @@ describe('unit-assembler', function() {
                 }
                 let asm = createAssembler(o)
                 let a = asm.open('A')
-                assert.deepStrictEqual(a.push({ id: 'x', seq: 0, total: 2 }, mkp(2)), { ok: true, done: false })
+                assert.deepStrictEqual(a.push({ id: 'x', seq: 0, total: 2 }, mkp(4)), { ok: true, done: false }) //非末片須恰為chunkBytes(4)位元組
                 assert.strictEqual(ft.pending(), 1) //timer讀不到 → 全域計時器
                 ft.advance(CFG.partialTtlMs)
                 assert.strictEqual(asm.size(), 0) //onExpire、trace讀不到 → 未給, 逾時處理仍完成
@@ -1820,11 +1948,15 @@ describe('unit-assembler', function() {
                 assert.strictEqual(asm.bytes(), 40, lab(v))
             }
             //有效值(含1與最大安全整數)為全體上限: 恰等於可收, 多1位元組即server busy
+            //(chunkBytes 4: 非末片須恰4位元組, 新訊息之首片至少多4位元組; 「多1位元組」由末片(1位元組)達成)
             let { asm } = newAsm({ ...cfg, maxPendingBytesTotal: 8 })
-            assert.strictEqual(asm.open('A').push({ id: 'm', seq: 0, total: 2 }, mkp(4)).ok, true)
+            let ca = asm.open('A')
+            assert.strictEqual(ca.push({ id: 'm', seq: 0, total: 2 }, mkp(4)).ok, true)
             assert.strictEqual(asm.open('B').push({ id: 'm', seq: 0, total: 2 }, mkp(4)).ok, true)
-            assert.deepStrictEqual(asm.open('C').push({ id: 'm', seq: 0, total: 2 }, mkp(1)), { ok: false, code: 'server busy', violation: false })
-            let one = newAsm({ ...cfg, maxPendingBytesTotal: 1 })
+            assert.deepStrictEqual(asm.open('C').push({ id: 'm', seq: 0, total: 2 }, mkp(4)), { ok: false, code: 'server busy', violation: false }) //8 + 4 > 8
+            assert.deepStrictEqual(ca.push({ id: 'm', seq: 1, total: 2 }, mkp(1)), { ok: false, code: 'server busy', violation: false }) //A之末片: 8 + 1 > 8(多1位元組)
+            //chunkBytes 1(此時非末片恰1位元組): 上限1恰等於可收, 多1位元組即server busy
+            let one = newAsm({ ...cfg, chunkBytes: 1, maxPendingBytesTotal: 1 })
             assert.strictEqual(one.asm.open('A').push({ id: 'm', seq: 0, total: 2 }, mkp(1)).ok, true)
             assert.strictEqual(one.asm.open('B').push({ id: 'm', seq: 0, total: 2 }, mkp(1)).code, 'server busy')
             let mx = newAsm({ ...cfg, maxPendingBytesTotal: Number.MAX_SAFE_INTEGER })
@@ -1837,13 +1969,13 @@ describe('unit-assembler', function() {
                 withGlobalTimer((ft) => {
                     let asm = createAssembler({ ...CFG, timer: t })
                     let a = asm.open('A')
-                    a.push({ id: 'g', seq: 0, total: 2 }, mkp(2))
+                    a.push({ id: 'g', seq: 0, total: 2 }, mkp(4)) //非末片須恰為chunkBytes(4)位元組
                     assert.strictEqual(ft.pending(), 1, `timer=${lab(t)}`)
                     ft.advance(CFG.partialTtlMs - 1)
                     assert.strictEqual(a.size(), 1)
                     ft.advance(1)
                     assert.strictEqual(a.size(), 0)
-                    a.push({ id: 'h', seq: 0, total: 2 }, mkp(2))
+                    a.push({ id: 'h', seq: 0, total: 2 }, mkp(4))
                     assert.strictEqual(ft.pending(), 1)
                     a.clear()
                     assert.strictEqual(ft.pending(), 0, `timer=${lab(t)} clear後以全域clearTimeout清除`)
@@ -1852,7 +1984,7 @@ describe('unit-assembler', function() {
             withGlobalTimer((ft) => {
                 let own = recTimer()
                 let asm = createAssembler({ ...CFG, timer: own })
-                asm.open('A').push({ id: 'g', seq: 0, total: 2 }, mkp(2))
+                asm.open('A').push({ id: 'g', seq: 0, total: 2 }, mkp(4))
                 assert.strictEqual(own.pending(), 1)
                 assert.strictEqual(ft.pending(), 0)
             })
@@ -1863,10 +1995,10 @@ describe('unit-assembler', function() {
                 let timer = createFakeTimer()
                 let asm = createAssembler({ ...CFG, timer, trace: v, maxPendingPerConn: 1, maxPendingBytesTotal: 4 })
                 let a = asm.open('A')
-                assert.strictEqual(a.push({ id: 'x', seq: 0, total: 3 }, mkp(3)).ok, true)
-                assert.strictEqual(a.push({ id: 'y', seq: 0, total: 3 }, mkp(1)).code, 'too many pending', lab(v)) //over-budget conn
+                assert.strictEqual(a.push({ id: 'x', seq: 0, total: 3 }, mkp(4)).ok, true) //非末片須恰為chunkBytes(4)位元組; 全體4 恰等於maxPendingBytesTotal
+                assert.strictEqual(a.push({ id: 'y', seq: 0, total: 3 }, mkp(4)).code, 'too many pending', lab(v)) //over-budget conn
                 let b = asm.open('B')
-                assert.strictEqual(b.push({ id: 'z', seq: 0, total: 3 }, mkp(2)).code, 'server busy', lab(v)) //over-budget total
+                assert.strictEqual(b.push({ id: 'z', seq: 0, total: 3 }, mkp(4)).code, 'server busy', lab(v)) //over-budget total(4 + 4 > 4)
                 timer.advance(CFG.partialTtlMs) //partial-expired
                 assert.strictEqual(asm.size(), 0, lab(v))
             }

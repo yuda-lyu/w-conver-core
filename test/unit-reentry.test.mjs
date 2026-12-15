@@ -778,4 +778,292 @@ describe('unit-reentry', function() {
             assert.strictEqual(t.tr.filter((x) => x.type === 'protocol-violation').length, 0)
         })
     })
+
+    //G6: 外送之控制物件須先登記、再送第一片: 第一片送出(conn.sendChunk、trace之send-chunk)時同步重入者, 所見之名額與取消對象皆已含該外送
+    describe('G6: 外送之控制物件先登記再送第一片', function() {
+
+        //取得第一次send-chunk之trace時執行 fn 之會期(mkServer之extra.trace)
+        function onFirstSendChunk(fn) {
+            let first = true
+            return (type) => {
+                if (type === 'send-chunk' && first) {
+                    first = false
+                    fn()
+                }
+            }
+        }
+
+        it('伺服端pushTo: onTrace之send-chunk事件內再pushTo(maxInflightPerConn為1) → 第二則得server busy, 只送出一片', async() => {
+            let inner = null
+            let m = null
+            let again = () => {
+                out(m.ss.pushTo('k1', 'b')).then((r) => {
+                    inner = r
+                })
+            }
+            m = mkServer({
+                opt: { maxInflightPerConn: 1 },
+                extra: { trace: onFirstSendChunk(again) },
+            })
+            let fc = createFakeConn()
+            m.ss.attach(fc.conn, { verified: true })
+            let p1 = out(m.ss.pushTo('k1', 'a'))
+            await idle()
+            assert.deepStrictEqual(inner, { ok: false, v: 'server busy' })
+            assert.strictEqual(fc.sent.length, 1)
+            fc.sent[0].ackCb({ ok: true })
+            assert.deepStrictEqual(await p1, { ok: true, v: undefined })
+            assert.strictEqual(m.timer.pending(), 0)
+        })
+
+        it('伺服端pushTo: conn.sendChunk內再pushTo(maxInflightPerConn為1) → 第二則得server busy, 只送出一片', async() => {
+            let inner = null
+            let m = mkServer({ opt: { maxInflightPerConn: 1 } })
+            let first = true
+            let fc = createFakeConn({
+                sendChunk: () => {
+                    if (first) {
+                        first = false
+                        out(m.ss.pushTo('k1', 'b')).then((r) => {
+                            inner = r
+                        })
+                    }
+                    return true
+                },
+            })
+            m.ss.attach(fc.conn, { verified: true })
+            let p1 = out(m.ss.pushTo('k1', 'a'))
+            await idle()
+            assert.deepStrictEqual(inner, { ok: false, v: 'server busy' })
+            assert.strictEqual(fc.sent.length, 1)
+            fc.sent[0].ackCb({ ok: true })
+            assert.deepStrictEqual(await p1, { ok: true, v: undefined })
+            assert.strictEqual(m.timer.pending(), 0)
+        })
+
+        it('伺服端pushTo: conn.sendChunk內再pushAll(maxInflightPerConn為1) → 該連線計入failed, 只送出一片', async() => {
+            let inner = null
+            let m = mkServer({ opt: { maxInflightPerConn: 1 } })
+            let first = true
+            let fc = createFakeConn({
+                sendChunk: () => {
+                    if (first) {
+                        first = false
+                        out(m.ss.pushAll('b')).then((r) => {
+                            inner = r
+                        })
+                    }
+                    return true
+                },
+            })
+            m.ss.attach(fc.conn, { verified: true })
+            let p1 = out(m.ss.pushTo('k1', 'a'))
+            await idle()
+            assert.deepStrictEqual(inner, { ok: true, v: { total: 1, ok: 0, failed: 1 } })
+            assert.strictEqual(fc.sent.length, 1)
+            fc.sent[0].ackCb({ ok: true })
+            await p1
+            assert.strictEqual(m.timer.pending(), 0)
+        })
+
+        it('伺服端回覆: 第一片送出時同步交付該請求之cancel → 回覆停止送出後續片(其後之片不再送出), trace reply-dropped一次', async() => {
+            let m = mkServer({ opt: { chunkBytes: 16384 } })
+            m.wo.on('execute', (func, input, pm) => pm.resolve('x'.repeat(40000))) //回覆至少3片
+            let hnd = null
+            let first = true
+            let fc = createFakeConn({
+                sendChunk: () => {
+                    if (first) {
+                        first = false
+                        let [cc] = chunksOf({ t: 'cancel', id: 'r1' }, 16384, 'c1')
+                        hnd.onChunk(cc.meta, cc.bytes, () => {})
+                    }
+                    return true
+                },
+            })
+            hnd = m.ss.attach(fc.conn, { verified: true })
+            let acks = feed(hnd.onChunk, { t: 'req', id: 'r1', func: 'f', input: 1, authorization: '' })
+            await idle()
+            assert.deepStrictEqual(acks, [{ ok: true }])
+            assert.strictEqual(fc.sent.length, 1) //第一片送出時即被cancel, 其餘片不送
+            assert.strictEqual(m.tr.filter((x) => x.type === 'reply-dropped').length, 1)
+            assert.strictEqual(m.timer.pending(), 0)
+        })
+
+        it('伺服端回覆(名額交棒之對照): 第一片送出時同步再來一則請求 → 名額仍計該回覆(maxInflightPerConn為1時得too many pending)', async() => {
+            let m = mkServer({ opt: { maxInflightPerConn: 1 } })
+            m.wo.on('execute', (func, input, pm) => pm.resolve(input))
+            let hnd = null
+            let first = true
+            let inner = null
+            let fc = createFakeConn({
+                sendChunk: () => {
+                    if (first) {
+                        first = false
+                        inner = feed(hnd.onChunk, { t: 'req', id: 'r2', func: 'f', input: 2, authorization: '' })
+                    }
+                    return true
+                },
+            })
+            hnd = m.ss.attach(fc.conn, { verified: true })
+            let acks = feed(hnd.onChunk, { t: 'req', id: 'r1', func: 'f', input: 1, authorization: '' })
+            await idle()
+            assert.deepStrictEqual(acks, [{ ok: true }])
+            assert.strictEqual(fc.sent.length, 1)
+            assert.deepStrictEqual(inner, [{ ok: false, code: 'too many pending' }]) //admit同步回應
+        })
+
+        it('伺服端pushTo: sendChunk內同步結束連線(onClose) → 當下即無殘留ack計時器, 以disconnected落定', async() => {
+            let m = mkServer()
+            let hnd = null
+            let inside = null
+            let fc = createFakeConn({
+                sendChunk: () => {
+                    hnd.onClose()
+                    inside = m.timer.pending()
+                    return true
+                },
+            })
+            hnd = m.ss.attach(fc.conn, { verified: true })
+            let p = out(m.ss.pushTo('k1', 'x'))
+            await idle()
+            assert.strictEqual(inside, 0) //重入當下(尚未返回送出者之前)已清除
+            assert.deepStrictEqual(await p, { ok: false, v: 'disconnected' })
+            assert.strictEqual(m.timer.pending(), 0)
+        })
+
+        it('伺服端回覆: sendChunk內同步結束連線(onClose) → 當下即無殘留ack計時器', async() => {
+            let m = mkServer()
+            m.wo.on('execute', (func, input, pm) => pm.resolve(input))
+            let hnd = null
+            let inside = null
+            let fc = createFakeConn({
+                sendChunk: () => {
+                    hnd.onClose()
+                    inside = m.timer.pending()
+                    return true
+                },
+            })
+            hnd = m.ss.attach(fc.conn, { verified: true })
+            feed(hnd.onChunk, { t: 'req', id: 'r1', func: 'f', input: 1, authorization: '' })
+            await idle()
+            assert.strictEqual(fc.sent.length, 1)
+            assert.strictEqual(inside, 0)
+            assert.strictEqual(m.timer.pending(), 0)
+        })
+
+        it('客戶端execute: sendChunk內同步落定該呼叫(cs.close()) → 當下即無殘留ack計時器', async() => {
+            let inside = null
+            let t = readyClient((cs) => {
+                cs.close()
+                inside = t.timer.pending()
+                return true
+            })
+            let p = out(t.cs.execute('f', 1))
+            await idle()
+            assert.strictEqual(t.fc.sent.length, 1)
+            assert.strictEqual(inside, 0)
+            assert.deepStrictEqual(await p, { ok: false, v: 'closed' })
+            assert.strictEqual(t.timer.pending(), 0)
+        })
+
+        it('客戶端execute: sendChunk內signal中止 → 以signal.reason落定, 當下只剩cancel之ack計時器(該呼叫第一片之ack計時器已清)', async() => {
+            let ac = new AbortController()
+            let inside = null
+            let t = readyClient((cs, meta, bytes, ackCb, r) => {
+                if (r.sent.length === 1) {
+                    ac.abort('stop') //同步落定並送cancel(第2次sendChunk)
+                    inside = t.timer.pending()
+                }
+                return true
+            })
+            let p = out(t.cs.execute('f', 1, null, { signal: ac.signal }))
+            await idle()
+            assert.deepStrictEqual(await p, { ok: false, v: 'stop' })
+            assert.strictEqual(inside, 1) //cancel之ack計時器; 第一片者(舊版尚未登記而取消不到)已清
+            assert.strictEqual(t.fc.sent.length, 2)
+            await t.cs.close()
+            assert.strictEqual(t.timer.pending(), 0)
+        })
+
+        it('伺服端pushTo: 序列化資料(使用端之getter)內同步結束連線 → 以disconnected落定, 不送出任何片、不建任何ack計時器', async() => {
+            let timer = createFakeTimer()
+            let made = 0
+            let orig = timer.setTimeout
+            timer.setTimeout = (...a) => {
+                made += 1
+                return orig(...a)
+            }
+            let m = mkServer({ timer })
+            let fc = createFakeConn()
+            let hnd = m.ss.attach(fc.conn, { verified: true })
+            let before = made
+            let data = {
+                get x() {
+                    hnd.onClose() //資料序列化之中連線已結束(pushTo已通過存活檢查)
+                    return 1
+                },
+            }
+            let r = await out(m.ss.pushTo('k1', data))
+            assert.deepStrictEqual(r, { ok: false, v: 'disconnected' })
+            assert.strictEqual(fc.sent.length, 0)
+            assert.strictEqual(made, before, '連線已結束者不建ack計時器(登記時即以disconnected取消, 不進送出流程)')
+            assert.strictEqual(timer.pending(), 0)
+        })
+
+        //客戶端cancel之外送於ack(ok或拒收)落定後須自連線之登記簿(outs)移除: 否則每個cancel留一筆至連線結束
+        //登記簿為內部集合, 以暫時包裝Set.prototype.add取得其收下之控制物件(形如{ promise, cancel, isSettled}), 落定後逐一核對已不在其集合內
+        for (let ackR of [{ ok: true }, { ok: false, code: 'server busy' }]) {
+            it(`客戶端cancel: cancel之外送獲${ackR.ok ? 'ok' : '拒收'}之ack而落定後, 即自連線之登記簿移除`, async() => {
+                let origAdd = Set.prototype.add
+                let origHas = Set.prototype.has
+                let added = []
+                Set.prototype.add = function(v) { // eslint-disable-line no-extend-native
+                    if (v !== null && typeof v === 'object' && typeof v.cancel === 'function' && typeof v.isSettled === 'function' && v.promise instanceof Promise) {
+                        added.push([this, v])
+                    }
+                    return Reflect.apply(origAdd, this, [v])
+                }
+                let t = null
+                try {
+                    t = readyClient()
+                    let ac = new AbortController()
+                    let p = out(t.cs.execute('f', 1, null, { signal: ac.signal }))
+                    await idle()
+                    ac.abort('stop')
+                    assert.deepStrictEqual(await p, { ok: false, v: 'stop' })
+                    assert.strictEqual(t.fc.sent.length, 2) //呼叫之req與cancel
+                    assert.strictEqual(added.length, 1, '連線登記簿收下cancel之控制物件(非空洞斷言)')
+                    assert.strictEqual(Reflect.apply(origHas, added[0][0], [added[0][1]]), true, '落定前仍在登記簿內')
+                    t.fc.sent[1].ackCb(ackR)
+                    await idle()
+                }
+                finally {
+                    Set.prototype.add = origAdd // eslint-disable-line no-extend-native
+                }
+                assert.strictEqual(added[0][1].isSettled(), true)
+                assert.strictEqual(Reflect.apply(origHas, added[0][0], [added[0][1]]), false, '落定後已自登記簿移除')
+                assert.strictEqual(t.timer.pending(), 0)
+            })
+        }
+
+        it('客戶端cancel: 送cancel之第一片時同步onDisconnect → 當下即無殘留ack計時器', async() => {
+            let inside = null
+            let t = readyClient((cs, meta, bytes, ackCb, r) => {
+                if (r.sent.length === 2) {
+                    cs.onDisconnect({ reason: 'disconnected', code: 'disconnected' })
+                    inside = t.timer.pending()
+                }
+                return true
+            })
+            let ac = new AbortController()
+            let p = out(t.cs.execute('f', 1, null, { signal: ac.signal }))
+            await idle()
+            ac.abort('stop')
+            assert.deepStrictEqual(await p, { ok: false, v: 'stop' })
+            assert.strictEqual(t.fc.sent.length, 2)
+            assert.strictEqual(inside, 0)
+            assert.strictEqual(t.timer.pending(), 0)
+        })
+    })
 })

@@ -16,7 +16,7 @@ let REFUSED_KEEP = 64
  *
  * 依序檢查每個片段, 不合即丟棄該訊息(含其已收之片段)並回傳拒絕, push永不拋錯(meta、酬載之讀取拋錯視為畸形):
  * 1. meta須為一般物件; id須為字串且符合RE_ID(以Map存放, 與原型鏈無關); seq、total須為安全整數, 1 ≤ total ≤ ceil(maxMessageBytes / min(chunkBytes, MIN_CHUNK_BYTES))(送端以兩端較小之片長切片, 故以協定最小片長計; 否則'message too large'); seq須等於下一個應收序號(拒重複、亂序、缺片); 同一id之total與首片一致
- * 2. 酬載須為Uint8Array/ArrayBuffer/Buffer, 長度1～chunkBytes, 累計不超過maxMessageBytes
+ * 2. 酬載須為Uint8Array/ArrayBuffer/Buffer, 長度1～chunkBytes, 累計不超過maxMessageBytes; 非末片(seq < total - 1)之長度須 ≥ min(chunkBytes, MIN_CHUNK_BYTES)(送端之非末片恆為兩端chunkBytes之較小者, 與第1點之片數上限共用同一個最小片長; 否則'protocol error', 計違規), 末片(及單片訊息)不限
  * 3. 上限(只對多片訊息; 單片訊息即收即交, 不進入組裝中): 本連線組裝中之訊息數 ≤ maxPendingPerConn、位元組和 ≤ maxPendingBytesPerConn、全部連線位元組和 ≤ maxPendingBytesTotal, 超過回'too many pending'或'server busy'(violation為false, 不計違規)
  * 4. 首片起算partialTtlMs未組完即丟棄, 並呼叫opt.onExpire(connKey, id)與trace('partial-expired')
  *
@@ -50,7 +50,11 @@ function createAssembler(opt) {
     }
     let chunkBytes = o.chunkBytes
     let maxMessageBytes = o.maxMessageBytes
-    let maxTotal = maxChunks(maxMessageBytes, Math.min(chunkBytes, MIN_CHUNK_BYTES))
+    //minChunk, 協定之最小片長(兩端chunkBytes之下限; 低階入口之chunkBytes更小者取之): 片數上限與非末片之長度下限共用此值——
+    //送端之非末片恆為兩端chunkBytes之較小者(≥ minChunk), 故片數 ≤ ceil(maxMessageBytes / minChunk), 且每個已收之非末片 ≥ minChunk,
+    //每連線可留之片段物件數 ≤ min(floor(maxPendingBytesPerConn / minChunk), maxPendingPerConn * (maxTotal - 1)); 否則少量位元組即可使連線留下大量物件
+    let minChunk = Math.min(chunkBytes, MIN_CHUNK_BYTES)
+    let maxTotal = maxChunks(maxMessageBytes, minChunk)
     let maxPendingPerConn = o.maxPendingPerConn
     let maxPendingBytesPerConn = o.maxPendingBytesPerConn
     let maxPendingBytesTotal = isPosInt(o.maxPendingBytesTotal) ? o.maxPendingBytesTotal : Infinity
@@ -148,6 +152,9 @@ function createAssembler(opt) {
             let n = u8 === null ? -1 : u8Len(u8) //自有屬性length與內部長度不一致(偽造之存取器)或讀取拋錯者視為畸形, 以免帳目與實際複製之位元組數不符
             if (n < 1 || n > chunkBytes) {
                 return rj(ERR.PROTOCOL_ERROR, true)
+            }
+            if (seq < total - 1 && n < minChunk) {
+                return rj(ERR.PROTOCOL_ERROR, true) //非末片短於協定之最小片長(送端之非末片恆為兩端片長之較小者): 末片不限
             }
 
             //entry

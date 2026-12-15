@@ -695,6 +695,23 @@ describe('unit-session-server', function() {
             await p
         }))
 
+        it('推送逾外送上限(maxInflightPerConn): reject server busy且每條逾限之連線各發一次over-budget(scope為sends); 未逾限者不發', guarded(async() => {
+            let s = mkSrv({ opt: { maxInflightPerConn: 1 } })
+            let a = attV(s, { id: 'k1' })
+            let b = attV(s, { id: 'k2' })
+            await idle()
+            let p1 = s.ss.pushTo('k1', 1)
+            assert.deepStrictEqual(traces(s, 'over-budget'), [], '上限內不發')
+            await assert.rejects(s.ss.pushTo('k1', 2), (e) => e === 'server busy')
+            assert.deepStrictEqual(traces(s, 'over-budget').map((t) => t.scope), ['sends'])
+            let p2 = s.ss.pushAll(3) //k1逾限、k2未逾限
+            assert.deepStrictEqual(traces(s, 'over-budget').map((t) => t.scope), ['sends', 'sends'])
+            ackAll(a.c)
+            ackAll(b.c)
+            await p1
+            assert.deepStrictEqual(await p2, { total: 2, ok: 1, failed: 1 })
+        }))
+
         //§7.3(10) 第 3 列
         it('release: 該訊息之全部片段落定時才對每片所回之handle呼叫release各一次', guarded(async() => {
             let rels = []

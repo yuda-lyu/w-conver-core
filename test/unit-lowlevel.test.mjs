@@ -108,8 +108,9 @@ describe('unit-lowlevel', function() {
                     trace: bad,
                 })
                 let c = asm.open('k1')
-                assert.strictEqual(c.push({ id: 'm1', seq: 0, total: 2 }, new Uint8Array(100)).ok, true)
-                assert.deepStrictEqual(c.push({ id: 'm2', seq: 0, total: 2 }, new Uint8Array(100)), { ok: false, code: 'too many pending', violation: false })
+                //非末片須 ≥ 協定最小片長(G2), 故以16384位元組為首片
+                assert.strictEqual(c.push({ id: 'm1', seq: 0, total: 2 }, new Uint8Array(16384)).ok, true)
+                assert.deepStrictEqual(c.push({ id: 'm2', seq: 0, total: 2 }, new Uint8Array(16384)), { ok: false, code: 'too many pending', violation: false })
             })
         })
     }

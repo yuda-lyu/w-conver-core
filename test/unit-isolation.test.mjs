@@ -293,7 +293,7 @@ describe('unit-isolation', function() {
             m.cs.onConnect(c.conn)
             m.cs.onHello({ v: 2, chunkBytes: 16384, maxMessageBytes: 1 << 20 })
             let acks = []
-            assert.doesNotThrow(() => m.cs.onChunk({ id: 'z1', seq: 0, total: 2 }, new Uint8Array(100), (a) => acks.push(a)))
+            assert.doesNotThrow(() => m.cs.onChunk({ id: 'z1', seq: 0, total: 2 }, new Uint8Array(16384), (a) => acks.push(a))) //非末片須 ≥ 協定最小片長(G2)
             await idle()
             assert.strictEqual(logs.filter((l) => l.label === 'internal error').length, 1)
             assertNoTextInSummary(logs)
@@ -306,7 +306,7 @@ describe('unit-isolation', function() {
             let s = mkServer({ timer: faultyTimer(), opt: { partialTtlMs: PTTL, chunkBytes: 16384, funLog: (label, safe, detail) => logs.push({ label, safe, detail }) } })
             let c = createFakeConn({ id: 's1' })
             let h = s.ss.attach(c.conn, { verified: true })
-            assert.doesNotThrow(() => h.onChunk({ id: 'z1', seq: 0, total: 2 }, new Uint8Array(100), () => {}))
+            assert.doesNotThrow(() => h.onChunk({ id: 'z1', seq: 0, total: 2 }, new Uint8Array(16384), () => {}))
             await idle()
             assert.strictEqual(logs.filter((l) => l.label === 'internal error').length, 1)
             assertNoTextInSummary(logs)
@@ -328,12 +328,12 @@ describe('unit-isolation', function() {
                             let m = mkClient({ timer: faultyTimer(), opt })
                             m.cs.onConnect(createFakeConn({ id: 'c1' }).conn)
                             m.cs.onHello({ v: 2, chunkBytes: 16384, maxMessageBytes: 1 << 20 })
-                            m.cs.onChunk({ id: 'z1', seq: 0, total: 2 }, new Uint8Array(100), () => {})
+                            m.cs.onChunk({ id: 'z1', seq: 0, total: 2 }, new Uint8Array(16384), () => {})
                         }
                         else {
                             let s = mkServer({ timer: faultyTimer(), opt })
                             let h = s.ss.attach(createFakeConn({ id: 's1' }).conn, { verified: true })
-                            h.onChunk({ id: 'z1', seq: 0, total: 2 }, new Uint8Array(100), () => {})
+                            h.onChunk({ id: 'z1', seq: 0, total: 2 }, new Uint8Array(16384), () => {})
                         }
                         await idle()
                     }

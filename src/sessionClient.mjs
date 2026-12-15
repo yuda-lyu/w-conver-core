@@ -18,7 +18,7 @@ import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
  * - close(reason)、terminate(reason, 選用): 關閉連線; terminate用於已交給傳輸之位元組無從收回時(ack逾時), 未提供則以close代之; reason恆為ERR_CODES之一
  *
  * 呼叫順序(每次傳輸連上): cs.onConnect(conn) → 轉接層送出客戶端hello(內容取cs.hello()與cs.getAuthorization()) → 收到伺服端hello時cs.onHello(h) → 每片呼叫cs.onChunk(meta, bytes, ack); 收到伺服端之'partial expired'控制訊息時cs.onPartialExpired(id); 傳輸層收到無法解成片段之訊框時cs.onViolation(計一次協定違規) → 傳輸中斷時cs.onDisconnect({ reason, code })
- * 另: 傳輸之重連成功時cs.emit('connReconnect'); 握手被伺服端拒絕時cs.onDenied(); 傳輸放棄重連時cs.shutdown('disconnected'); 使用端關閉時cs.close()
+ * 另: 傳輸之重連成功時由轉接層呼叫cs.emit('connReconnect')(核心不發connReconnect, 只於收到hello時發connOpen; 兩者之先後不保證); 握手被伺服端拒絕時cs.onDenied(); 傳輸放棄重連時cs.shutdown('disconnected'); 使用端關閉時cs.close()
  *
  * 入站方法(onHello、onChunk、onPartialExpired、onViolation、onDisconnect)不辨識事件來自哪一條連線: 轉接層須丟棄舊連線之遲到事件(以連線物件或世代比對), 否則舊連線之事件會作用於新連線; 惟已無連線(已中斷或永久關閉)時遲到之片靜默丟棄
  * 握手期限: 核心於onConnect起算ackTimeoutMs, 逾時視同hello不合而永久關閉; 轉接層若自傳輸建立起另有握手期限(含升級前之階段), 且逾時須能重連, 應於其期限屆至時自行結束該傳輸並呼叫onDisconnect(核心之計時器隨之清除)
@@ -29,7 +29,7 @@ import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
  * 全部計時器(hello逾時、閒置逾時、ack逾時、組裝逾時)經o.timer(未給用全域計時器), 其觸發皆可由trace觀察; 落定或關閉後不殘留計時器
  * 監聽者、getToken、cbProgress、onTrace、funLog與conn之成員拋錯或回傳被拒絕之Promise時皆被隔離, 不會成為uncaughtException或unhandled rejection
  *
- * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(scope為'conn'或'total')、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'execute-timeout': { id }
+ * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(客戶端之scope只有'conn'; 'total'、'inflight'與'sends'僅伺服端)、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'execute-timeout': { id }
  *
  * @memberof WConvercr
  * @param {Object} o 輸入設定物件
@@ -42,7 +42,7 @@ import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
  */
 function createClientSession(o) {
     let kit = createKit(o, 'client')
-    let { po, trace, diagAuth, emitSafe, emitSafeD, emitError, closeConn, setT, clearT } = kit
+    let { po, trace, diagAuth, emitSafeD, emitError, closeConn, setT, clearT } = kit
 
     //狀態
     let closedCode = null //非null代表永久關閉, 其後之呼叫以此值reject
@@ -54,6 +54,11 @@ function createClientSession(o) {
     let waiters = new Set() //等待hello之呼叫
     let outs = new Set() //本次連線上之cancel外送(不屬任一呼叫, 連線結束時一併取消)
     let lastAuth = '' //最近一次取得之authorization, 列為診斷細節之秘密
+
+    //emitSafe, 通知型事件(connOpen、connClose、connReconnect、error、cs.emit所發者): 監聽者失敗之診斷細節另遮罩最近一次之權杖(與serverPush同等)
+    function emitSafe(name, ...args) {
+        emitSafeD(diagAuth(lastAuth), name, ...args)
+    }
 
     //emitErrorAuth, 同emitError而診斷細節另遮罩最近一次之權杖
     function emitErrorAuth(msg, getDetail) {
@@ -168,7 +173,8 @@ function createClientSession(o) {
     }
 
     //startOut, 對現行連線送出一則訊息之全部片段; ack逾時者中斷該連線
-    function startOut(id, bytes, alive, onAck) {
+    //register(h)於送第一片之前呼叫(控制物件先登記再送): 送第一片時(conn.sendChunk、trace)同步重入之落定、取消、結束連線取消得到該外送
+    function startOut(id, bytes, alive, onAck, register) {
         let cn = conn
         return kit.startSend({
             conn: cn,
@@ -178,6 +184,7 @@ function createClientSession(o) {
             chunkBytes: Math.min(po.chunkBytes, hello.chunkBytes),
             onAck,
             onTimeout: () => lostConn(cn, ERR.TIMEOUT),
+            register,
         })
     }
 
@@ -190,15 +197,11 @@ function createClientSession(o) {
         if (!enc.ok) {
             return
         }
-        let cn = conn
-        let h = startOut(genID(), enc.bytes, () => true, null)
-        if (conn !== cn) {
-            h.cancel(ERR.DISCONNECTED) //sendChunk之內同步結束了該連線(resetConn取消不到尚未登記者)
-            return
-        }
-        outs.add(h) //連線結束(斷線、永久關閉、換連線)時於resetConn取消, 不殘留ack計時器
-        let del = () => outs.delete(h)
-        h.promise.then(del, del)
+        startOut(genID(), enc.bytes, () => true, null, (h) => {
+            outs.add(h) //連線結束(斷線、永久關閉、換連線)時於resetConn取消, 不殘留ack計時器; 先於第一片登記, sendChunk內同步結束連線者亦取消得到
+            let del = () => outs.delete(h)
+            h.promise.then(del, del)
+        })
     }
 
     //waitHello, 回傳{ promise, cancel }: 呼叫落定(中止、逾時)時以cancel移除其等待者(不留至hello或關閉)
@@ -277,7 +280,8 @@ function createClientSession(o) {
             let idle = null
             let sender = null
             let sent = false
-            let prog = kit.makeProgress(cbProgress)
+            let authorization = null //本呼叫所用之權杖(每呼叫只取一次, 見drive)
+            let prog = kit.makeProgress(cbProgress, () => diagAuth(authorization, lastAuth)) //cbProgress失敗之診斷細節: 遮罩本呼叫之權杖與最近一次之權杖(兩者於權杖輪換後不同)
             let onAbort = null
             let wh = null
 
@@ -356,7 +360,6 @@ function createClientSession(o) {
             }
 
             //drive, 等hello → 取權杖(每呼叫只取一次) → 編碼 → 送出; 等候期間連線中斷者續等下一次連線之hello(排隊政策)
-            let authorization = null
             let bytes = null
             let drive = async() => {
                 for (;;) {
@@ -393,15 +396,15 @@ function createClientSession(o) {
                         return
                     }
                     sent = true
+                    //sender於送第一片之前指派(register): sendChunk之內同步落定該呼叫者(settle)取消得到, 不殘留ack計時器
                     sender = startOut(id, bytes, () => !done, (p, total) => {
                         rec.activity()
                         if (prog) {
                             prog('upload', Math.floor(p / total * 100), p)
                         }
+                    }, (h) => {
+                        sender = h
                     })
-                    if (done) {
-                        sender.cancel('done') //sendChunk之內同步落定了該呼叫(其時sender尚未指派, settle取消不到): 此處補取消, 不殘留ack計時器
-                    }
                     sender.promise.then(() => {
                         if (kind === 'push') {
                             rec.settle(true, undefined)
@@ -581,7 +584,9 @@ function createClientSession(o) {
         }
         let env = decodeEnvelope(r.bytes)
         //伺服端只送res、push、err, 且封套id須與片段id相同(同一筆關聯id); 不合者先回拒絕再記違規
-        if (env === null || (env.t !== 'res' && env.t !== 'push' && env.t !== 'err') || env.id !== m.id) {
+        //另: 片段id為進行中execute之id者(其回覆之關聯id)只可為res、err; push之id由伺服端自產、不會等於用戶端之呼叫id,
+        //故此處之push為協定違規(否則伺服端反覆送出可每則皆重設該呼叫之閒置計時而使其永不落定)
+        if (env === null || (env.t !== 'res' && env.t !== 'push' && env.t !== 'err') || env.id !== m.id || (isExec && env.t === 'push')) {
             ackSafe({ ok: false, code: ERR.PROTOCOL_ERROR })
             if (isExec) {
                 rec.settle(false, ERR.PROTOCOL_ERROR)
@@ -620,7 +625,7 @@ function createClientSession(o) {
     /**
      * 收到伺服端之資料片時呼叫(每片須帶ack函數, 否則計違規)
      *
-     * 已連線而未收hello者回ack'protocol error'並計違規(已無連線者之遲到片靜默丟棄); 組裝拒絕者回拒收碼, 若該id為進行中之execute即以該碼落定(超量'message too large'不計違規); 完成後依封套分派: res(success以output resolve, error以伺服端之msg reject)、err(以其碼reject, 不在ACK_CODES者為'protocol error')、push(發serverPush(data, { mode }))
+     * 已連線而未收hello者回ack'protocol error'並計違規(已無連線者之遲到片靜默丟棄); 組裝拒絕者回拒收碼, 若該id為進行中之execute即以該碼落定(超量'message too large'不計違規); 完成後依封套分派: res(success以output resolve, error以伺服端之msg reject)、err(以其碼reject, 不在ACK_CODES者為'protocol error')、push(發serverPush(data, { mode })); 片段id為進行中之execute之id者, 其完整訊息只收res與err(封套id須同片段id), 其餘(含封套種類為push者)回ack'protocol error'、計一次違規並以'protocol error'落定該呼叫(不發serverPush; 否則伺服端可反覆送此類訊息使該呼叫之閒置逾時永不屆至)
      *
      * @memberof WConvercr
      * @function onChunk
@@ -733,7 +738,7 @@ function createClientSession(o) {
     }
 
     /**
-     * 關閉(恆resolve): 永久關閉為'closed', 不再重連; 排隊與在途呼叫以'closed'落定, 其後之呼叫reject'closed'
+     * 關閉(恆resolve): 永久關閉為'closed', 不再重連; 排隊與在途呼叫以'closed'落定; 永久關閉以首個原因為準(先前已因他因永久關閉者不改寫, 呼叫以該首個原因落定); 其後之呼叫: func無效者reject引數錯誤、signal無效或已中止者reject其錯誤或signal.reason, 其餘reject永久關閉之原因(通常'closed')
      *
      * @memberof WConvercr
      * @function close

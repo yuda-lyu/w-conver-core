@@ -15,7 +15,7 @@ let CFG = {
 }
 
 
-//b, 位元組
+//b, 位元組(注意: 於CFG之下, 非末片之酬載須恰為4位元組(min(chunkBytes, MIN_CHUNK_BYTES)為下限、chunkBytes為上限), 作為合法前置之非末片須給4個值; 末片1～4位元組)
 let b = (...ns) => new Uint8Array(ns)
 
 
@@ -34,13 +34,13 @@ let VECTORS = [
     { name: 'seq為1.5', feeds: [f('a', 1.5, 2, b(120))], expect: { delivered: 0, codes: ['protocol error'] } },
     { name: 'seq為空字串(1.x之toNumber為0)', feeds: [f('a', '', 1, b(123, 125))], expect: { delivered: 0, codes: ['protocol error'] } },
     { name: 'total為0', feeds: [f('a', 0, 0, b(120))], expect: { delivered: 0, codes: ['protocol error'] } },
-    { name: 'total超過片數上限', feeds: [f('a', 0, 5, b(120))], expect: { delivered: 0, codes: ['message too large'] } },
+    { name: 'total超過片數上限', feeds: [f('a', 0, 5, b(120, 120, 120, 120))], expect: { delivered: 0, codes: ['message too large'] } },
     { name: 'total近2^32', feeds: [f('a', 4294967294, 4294967295, b(120))], expect: { delivered: 0, codes: ['message too large'] } },
     { name: 'seq大於等於total', feeds: [f('a', 2, 2, b(120))], expect: { delivered: 0, codes: ['protocol error'] } },
-    { name: '同一id之total前後不一', feeds: [f('a', 0, 3, b(1)), f('a', 1, 2, b(2))], expect: { delivered: 0, codes: [null, 'protocol error'] } },
-    { name: '重複片段', feeds: [f('a', 0, 3, b(1)), f('a', 0, 3, b(1))], expect: { delivered: 0, codes: [null, 'protocol error'] } },
-    { name: '重複最後一片', feeds: [f('a', 0, 2, b(123)), f('a', 1, 2, b(125)), f('a', 1, 2, b(125))], expect: { delivered: 1, codes: [null, null, 'protocol error'] } },
-    { name: '亂序', feeds: [f('a', 0, 3, b(1)), f('a', 2, 3, b(3))], expect: { delivered: 0, codes: [null, 'protocol error'] } },
+    { name: '同一id之total前後不一', feeds: [f('a', 0, 3, b(1, 2, 3, 4)), f('a', 1, 2, b(2))], expect: { delivered: 0, codes: [null, 'protocol error'] } },
+    { name: '重複片段', feeds: [f('a', 0, 3, b(1, 2, 3, 4)), f('a', 0, 3, b(1, 2, 3, 4))], expect: { delivered: 0, codes: [null, 'protocol error'] } },
+    { name: '重複最後一片', feeds: [f('a', 0, 2, b(123, 1, 2, 3)), f('a', 1, 2, b(125)), f('a', 1, 2, b(125))], expect: { delivered: 1, codes: [null, null, 'protocol error'] } },
+    { name: '亂序', feeds: [f('a', 0, 3, b(1, 2, 3, 4)), f('a', 2, 3, b(3))], expect: { delivered: 0, codes: [null, 'protocol error'] } },
     { name: '缺片(只送最後一片)', feeds: [f('a', 1, 2, b(125))], expect: { delivered: 0, codes: ['protocol error'] } },
     { name: '酬載為空', feeds: [f('a', 0, 1, b())], expect: { delivered: 0, codes: ['protocol error'] } },
     { name: '酬載超過chunkBytes', feeds: [f('a', 0, 1, b(1, 2, 3, 4, 5))], expect: { delivered: 0, codes: ['protocol error'] } },
@@ -51,11 +51,11 @@ let VECTORS = [
     { name: 'id含|', feeds: [f('a|b', 0, 1, b(123, 125))], expect: { delivered: 0, codes: ['protocol error'] } },
     ...PROTO_NAMES.map((id) => ({
         name: `id為${id}(原型鏈成員名)`,
-        feeds: [f(id, 0, 2, b(123)), f(id, 1, 2, b(125))],
+        feeds: [f(id, 0, 2, b(123, 1, 2, 3)), f(id, 1, 2, b(125))],
         expect: { delivered: 1, codes: [null, null] },
     })),
     //跨連線拼接(中1、N12)
-    { name: '連線A送前半後斷線、連線B送後半', feeds: [f('k', 0, 2, b(123), 'A'), { conn: 'A', close: true }, f('k', 1, 2, b(125), 'B')], expect: { delivered: 0, codes: [null, 'protocol error'] } },
+    { name: '連線A送前半後斷線、連線B送後半', feeds: [f('k', 0, 2, b(123, 1, 2, 3), 'A'), { conn: 'A', close: true }, f('k', 1, 2, b(125), 'B')], expect: { delivered: 0, codes: [null, 'protocol error'] } },
 ]
 
 

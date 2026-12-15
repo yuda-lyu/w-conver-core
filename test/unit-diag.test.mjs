@@ -198,6 +198,186 @@ describe('unit-diag', function() {
         assert.strictEqual(hit[0][3], 'error')
     })
 
+    //G5: 監聽者(execute以外)與cbProgress拋錯時, 診斷細節為錯誤本身(使用端之funLog取得), 遮罩與execute路徑同等
+    describe('G5: 監聽者與cbProgress失敗之診斷細節', function() {
+
+        //取該類診斷中帶細節者
+        let withDetail = (logs, label) => logs.filter((x) => x[1] === label && x.length === 4 && x[3] !== undefined)
+
+        it('伺服端connChange監聽者拋錯: funLog之細節為該錯誤(保留訊息), 安全欄位為事件名', async() => {
+            let { link, logs } = probe()
+            link.wsrv.on('connChange', () => {
+                throw new Error('boom in connChange')
+            })
+            link.connect()
+            await link.settle()
+            let l = withDetail(logs, 'listener threw')
+            assert.ok(l.some((x) => x[0] === 's' && JSON.stringify(x[2]) === JSON.stringify({ code: 'connChange' }) && dump(x[3]).includes('boom in connChange')), JSON.stringify(logs.map((x) => x[1])))
+        })
+
+        it('客戶端connOpen監聽者拋錯(訊息含最近一次之權杖): 細節為該錯誤, 已遮罩權杖(與execute路徑同等)', async() => {
+            let { link, logs } = probe()
+            link.wcli.on('connOpen', () => {
+                throw new Error(`boom in connOpen with ${TK}`)
+            })
+            link.connect()
+            await link.settle()
+            let l = withDetail(logs, 'listener threw')
+            let hit = l.filter((x) => x[0] === 'c' && JSON.stringify(x[2]) === JSON.stringify({ code: 'connOpen' }))
+            assert.ok(hit.length >= 1, '應有帶細節之診斷')
+            assert.ok(hit.some((x) => dump(x[3]).includes('boom in connOpen')), '細節保留非秘密之文字')
+            assert.ok(!dump(logs).includes(TK), '診斷含權杖')
+            assert.ok(!dump(link.ev).includes(TK), '事件含權杖')
+        })
+
+        it('客戶端serverPush監聽者拋錯: 細節為該錯誤且已遮罩權杖', async() => {
+            let { link, logs } = probe()
+            link.wcli.on('serverPush', () => {
+                throw new Error(`boom in serverPush with ${TK}`)
+            })
+            link.connect()
+            await link.settle()
+            await out(link.ss.pushTo(link.ss.connIds()[0], 'hi'))
+            let l = withDetail(logs, 'listener threw').filter((x) => x[0] === 'c' && JSON.stringify(x[2]) === JSON.stringify({ code: 'serverPush' }))
+            assert.ok(l.length >= 1)
+            assert.ok(l.some((x) => dump(x[3]).includes('boom in serverPush')))
+            assert.ok(!dump(logs).includes(TK))
+        })
+
+        it('客戶端cbProgress拋錯(訊息含權杖)與回傳被拒絕之Promise: 只記一次診斷, 細節為該錯誤且已遮罩權杖, 呼叫照常完成', async() => {
+            for (let mode of ['throw', 'reject']) {
+                let { link, logs } = probe()
+                link.wsrv.on('execute', (func, input, pm) => pm.resolve(input))
+                link.connect()
+                await link.settle()
+                let cb = mode === 'throw'
+                    ? () => {
+                        throw new Error(`boom in cbProgress with ${TK}`)
+                    }
+                    : () => Promise.reject(new Error(`boom in cbProgress with ${TK}`))
+                let r = await out(link.cs.execute('f', 'y'.repeat(40000), cb))
+                assert.strictEqual(r.ok, true, mode)
+                await link.settle()
+                let l = withDetail(logs, 'cbProgress threw')
+                assert.strictEqual(logs.filter((x) => x[1] === 'cbProgress threw').length, 1, `${mode}: 只記一次`)
+                assert.strictEqual(l.length, 1, `${mode}: 細節應有`)
+                assert.ok(dump(l[0][3]).includes('boom in cbProgress'), mode)
+                assert.ok(!dump(logs).includes(TK), `${mode}: 診斷含權杖`)
+            }
+        })
+
+        it('客戶端cbProgress拋錯時權杖已輪換: 該呼叫自己之權杖與最近一次之權杖皆遮罩', async() => {
+            let n = 0
+            let tks = []
+            let { link, logs } = probe({
+                client: {
+                    getToken: () => {
+                        n += 1
+                        let tk = `ROTATE-TOKEN-${n}-qwerty`
+                        tks.push(tk)
+                        return tk
+                    }
+                },
+            })
+            let pms = []
+            link.wsrv.on('execute', (func, input, pm) => {
+                if (func === 'slow') {
+                    pms.push(pm)
+                    return
+                }
+                pm.resolve(input)
+            })
+            link.connect()
+            await link.settle()
+            let tkSlow = null
+            let p1 = out(link.cs.execute('slow', 1, ({ m }) => {
+                if (m === 'download') {
+                    throw new Error(`boom in rotated cbProgress with ${tkSlow} and ${tks[tks.length - 1]}`)
+                }
+            }))
+            await link.settle()
+            tkSlow = tks[tks.length - 1]
+            assert.deepStrictEqual(await out(link.cs.execute('fast', 2)), { ok: true, v: 2 }) //另一呼叫取新權杖
+            let tkLast = tks[tks.length - 1]
+            assert.notStrictEqual(tkSlow, tkLast, '前提: 權杖已輪換')
+            assert.strictEqual(pms.length, 1)
+            pms[0].resolve('done')
+            assert.deepStrictEqual(await p1, { ok: true, v: 'done' })
+            await link.settle()
+            let l = withDetail(logs, 'cbProgress threw')
+            assert.strictEqual(l.length, 1)
+            assert.ok(dump(l[0][3]).includes('boom in rotated cbProgress'))
+            assert.strictEqual(dump(logs).includes(tkSlow), false, '診斷含該呼叫自己之權杖')
+            assert.strictEqual(dump(logs).includes(tkLast), false, '診斷含最近一次之權杖')
+        })
+
+        it('客戶端cbProgress拋錯於預設出口(未給funLog): 走console.warn一次(不走console.log與console.error)', async() => {
+            let calls = []
+            let orig = { warn: console.warn, log: console.log, error: console.error }
+            for (let k of ['warn', 'log', 'error']) {
+                console[k] = (...a) => calls.push([k, ...a])
+            }
+            try {
+                let link = createLink({ sync: true, client: { funLog: undefined, getToken: () => TK } })
+                link.wsrv.on('execute', (func, input, pm) => pm.resolve(input))
+                link.connect()
+                await link.settle()
+                let r = await out(link.cs.execute('f', 'y'.repeat(40000), () => {
+                    throw new Error('boom in cbProgress')
+                }))
+                assert.strictEqual(r.ok, true)
+                await link.settle()
+            }
+            finally {
+                Object.assign(console, orig)
+            }
+            let c = calls.filter((a) => a[1] === 'cbProgress threw')
+            assert.strictEqual(c.length, 1, '預設出口有輸出且只一次(非空洞斷言)')
+            assert.strictEqual(c[0][0], 'warn')
+        })
+
+        it('伺服端pushTo之cbProgress拋錯: 細節為該錯誤', async() => {
+            let { link, logs } = probe()
+            link.connect()
+            await link.settle()
+            let r = await out(link.ss.pushTo(link.ss.connIds()[0], 'z'.repeat(40000), () => {
+                throw new Error('boom in push cbProgress')
+            }))
+            assert.strictEqual(r.ok, true)
+            let l = withDetail(logs, 'cbProgress threw')
+            assert.strictEqual(l.length, 1)
+            assert.strictEqual(l[0][0], 's')
+            assert.ok(dump(l[0][3]).includes('boom in push cbProgress'))
+        })
+
+        it('error事件之監聽者拋錯: 只隔離不記錄(不發listener threw, 不遞迴)', async() => {
+            let { link, logs } = probe()
+            link.wcli.on('error', () => {
+                throw new Error('boom in error listener')
+            })
+            link.connect()
+            await link.settle()
+            link.cs.onDenied() //發error('permission denied')
+            await link.settle()
+            assert.ok(logs.filter((x) => x[1] === 'permission denied').length >= 1, '對照: error事件本身之診斷仍記錄')
+            assert.strictEqual(logs.filter((x) => x[1] === 'listener threw').length, 0)
+        })
+    })
+
+    //G3: tokenType內含空白(如My Scheme)時, 單獨出現之權杖亦被遮罩
+    it('G3: tokenType含空白(My Scheme): 伺服端監聽者拋出含裸權杖之訊息 → 回給客戶端之值與診斷皆不含該權杖', async() => {
+        let bare = 'tok-BARE-9f8e7d6c'
+        let { link, logs } = probe({ client: { tokenType: 'My Scheme', getToken: () => bare } })
+        link.wsrv.on('execute', (func, input, pm) => pm.reject(new Error(`denied for ${bare} here`)))
+        link.connect()
+        await link.settle()
+        let r = await out(link.cs.execute('f', 1))
+        assert.strictEqual(r.ok, false)
+        assert.ok(dump(r.v).includes('denied'), '遮罩後仍有非秘密之內容')
+        assert.ok(!dump(r.v).includes(bare), '回給客戶端之值含裸權杖')
+        assert.ok(!dump(logs).includes(bare), '診斷含裸權杖')
+    })
+
 })
 
 

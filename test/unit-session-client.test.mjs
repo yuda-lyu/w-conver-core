@@ -1363,8 +1363,8 @@ describe('unit-session-client', function() {
             //too many pending: 兩筆呼叫各送回覆首片
             let c1 = await startCall(t, 'f', 1)
             let c2 = await startCall(t, 'g', 2)
-            let r1 = chunksOf(resEnv(c1.req.id, 'a'.repeat(15000)), 8192)
-            let r2 = chunksOf(resEnv(c2.req.id, 'b'.repeat(15000)), 8192)
+            let r1 = chunksOf(resEnv(c1.req.id, 'a'.repeat(17000)), 16384) //非末片須 ≥ 協定最小片長(G2): 首片16384位元組, 全訊息仍小於maxMessageBytes
+            let r2 = chunksOf(resEnv(c2.req.id, 'b'.repeat(17000)), 16384)
             push1(t, r1[0].meta, r1[0].bytes)
             for (let i = 0; i < 4; i++) {
                 assert.deepStrictEqual(push1(t, r2[0].meta, r2[0].bytes).length, 1)
@@ -2907,5 +2907,102 @@ describe('unit-session-client', function() {
         })
 
     }
+
+    //G1: 進行中之execute(以其id為片段id)收到封套t為push者為協定違規, 不得重設該呼叫之閒置計時(否則伺服端反覆送出可使呼叫永不落定)
+    describe('G1: 進行中之execute收到id相同之push封套', function() {
+
+        function open(opt = { timeout: 1000 }) {
+            return setup({ opt })
+        }
+
+        //取得進行中之execute之id(自其首片之封套)
+        async function startExec(t, input = 1) {
+            let st = track(t.cs.execute('f', input))
+            await idle()
+            return { st, id: decodeEnvelope(t.fc.sent[0].bytes).id }
+        }
+
+        it('片段id與封套id皆為該execute之id、封套t為push: 負ack(protocol error)、呼叫以protocol error落定、計一次違規、不發serverPush', async() => {
+            let t = open()
+            let { st, id } = await startExec(t)
+            let acks = feed(t.cs.onChunk, { t: 'push', id, mode: 'deliver', data: 'x' })
+            await idle()
+            assert.deepStrictEqual(acks, [{ ok: false, code: 'protocol error' }])
+            assert.strictEqual(st.state, 'rejected')
+            assert.strictEqual(st.v, 'protocol error')
+            assert.deepStrictEqual(t.tr.filter((x) => x.type === 'protocol-violation'), [{ type: 'protocol-violation', code: 'protocol error', count: 1 }])
+            assert.strictEqual(t.ev.filter((e) => e[0] === 'serverPush').length, 0)
+        })
+
+        it('多片之push封套(片段id為execute之id): 首片起之閒置重設受組裝逾時約束, 末片到齊後以protocol error落定(不發serverPush)', async() => {
+            let t = open()
+            let { st, id } = await startExec(t)
+            let cs = chunksOf({ t: 'push', id, mode: 'deliver', data: 'y'.repeat(40000) })
+            assert.ok(cs.length >= 3)
+            let acks = []
+            for (let c of cs.slice(0, -1)) {
+                t.cs.onChunk(c.meta, c.bytes, (r) => acks.push(r))
+            }
+            assert.deepStrictEqual(acks, cs.slice(0, -1).map(() => ({ ok: true })))
+            assert.strictEqual(st.state, 'pending')
+            let last = cs[cs.length - 1]
+            t.cs.onChunk(last.meta, last.bytes, (r) => acks.push(r))
+            await idle()
+            assert.deepStrictEqual(acks[acks.length - 1], { ok: false, code: 'protocol error' })
+            assert.strictEqual(st.state, 'rejected')
+            assert.strictEqual(st.v, 'protocol error')
+            assert.strictEqual(t.ev.filter((e) => e[0] === 'serverPush').length, 0)
+        })
+
+        it('反覆送出(閒置逾時之一半為間隔): 第一則即落定, 不使呼叫活過閒置逾時', async() => {
+            let t = open({ timeout: 1000 })
+            let { st, id } = await startExec(t)
+            for (let i = 0; i < 6; i++) {
+                t.timer.advance(500)
+                feed(t.cs.onChunk, { t: 'push', id, mode: 'deliver', data: i })
+            }
+            await idle()
+            //1.0.1: 每則皆重設閒置計時, 6則(共3000ms)後呼叫仍未落定; 修正後第一則即以protocol error落定
+            assert.strictEqual(st.state, 'rejected')
+            assert.strictEqual(st.v, 'protocol error')
+        })
+
+        it('一般推送(自產id, 與進行中之呼叫無關): 照常送達(serverPush), 不影響該呼叫(其閒置逾時不被延長, 其後之回覆照常落定)', async() => {
+            let t = open({ timeout: 1000 })
+            let { st } = await startExec(t)
+            t.timer.advance(900)
+            let acks = feed(t.cs.onChunk, { t: 'push', id: 'srv-push-1', mode: 'broadcast', data: 'hello' })
+            await idle()
+            assert.deepStrictEqual(acks, [{ ok: true }])
+            assert.deepStrictEqual(t.ev.filter((e) => e[0] === 'serverPush'), [['serverPush', 'hello', { mode: 'broadcast' }]])
+            assert.strictEqual(st.state, 'pending')
+            assert.strictEqual(t.tr.filter((x) => x.type === 'protocol-violation').length, 0)
+            //推送不重設閒置計時: 再過150ms(自呼叫起共1050ms)呼叫以timeout落定
+            t.timer.advance(150)
+            await idle()
+            assert.strictEqual(st.state, 'rejected')
+            assert.strictEqual(st.v, 'timeout')
+            //另一呼叫: 推送之後其回覆照常落定
+            let t2 = open({ timeout: 1000 })
+            let r2 = await startExec(t2, 2)
+            feed(t2.cs.onChunk, { t: 'push', id: 'srv-push-2', mode: 'deliver', data: 'x' })
+            feed(t2.cs.onChunk, { t: 'res', id: r2.id, state: 'success', output: 'ok' })
+            await idle()
+            assert.strictEqual(r2.st.state, 'resolved')
+            assert.strictEqual(r2.st.v, 'ok')
+        })
+
+        it('進行中者為客戶端之push(kind為push)時, 同id之push封套視為未知關聯: 不重設閒置、照常發serverPush(非execute)', async() => {
+            let t = open({ timeout: 1000 })
+            let pst = track(t.cs.push('data'))
+            await idle()
+            let id = decodeEnvelope(t.fc.sent[0].bytes).id
+            feed(t.cs.onChunk, { t: 'push', id, mode: 'deliver', data: 'x' })
+            await idle()
+            assert.strictEqual(t.tr.filter((x) => x.type === 'protocol-violation').length, 0)
+            assert.strictEqual(t.ev.filter((e) => e[0] === 'serverPush').length, 1)
+            assert.strictEqual(pst.state, 'pending') //等待自身之ack
+        })
+    })
 
 })

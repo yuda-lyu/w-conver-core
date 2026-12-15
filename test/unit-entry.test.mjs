@@ -6,6 +6,7 @@ import evem from 'wsemi/src/evem.mjs'
 import * as W from '../src/WConvercr.mjs'
 import { createKit } from '../src/_kit.mjs'
 import { mkPo, createFakeConn } from './tools/fakeConn.mjs'
+import createFakeTimer from './tools/fakeTimer.mjs'
 
 
 //入口之匯出集合、createServerSession與createClientSession之輸入檢查、src之依賴界線(掃描原始碼)
@@ -234,6 +235,46 @@ describe('unit-entry', function() {
             let kc = createKit({ po: mkPo('client', { funLog: () => {} }), wo: evem() }, 'client')
             assert.ok(Object.isFrozen(kc.po))
             assert.strictEqual('errs' in kc.po, false)
+        })
+
+        it('G6: createKit之startSend: register先於第一片之送出, 以控制物件{ promise, cancel, isSettled }呼叫; 回傳同一形狀; 未給register者照送', async() => {
+            let timer = createFakeTimer()
+            let kit = createKit({ po: mkPo('server', { funLog: () => {} }), wo: evem(), timer }, 'server')
+            let order = []
+            let conn = {
+                sendChunk: () => {
+                    order.push('send')
+                    return true
+                },
+            }
+            let regCtl = null
+            let ctl = kit.startSend({
+                conn,
+                alive: () => true,
+                id: 'a1',
+                bytes: new Uint8Array(5),
+                chunkBytes: 16384,
+                register: (c) => {
+                    order.push('register')
+                    regCtl = c
+                },
+            })
+            assert.deepStrictEqual(order, ['register', 'send'])
+            assert.deepStrictEqual(Object.keys(ctl).sort(), ['cancel', 'isSettled', 'promise'])
+            assert.deepStrictEqual(Object.keys(regCtl).sort(), ['cancel', 'isSettled', 'promise'])
+            assert.strictEqual(regCtl.promise, ctl.promise)
+            assert.strictEqual(ctl.isSettled(), false)
+            assert.strictEqual(timer.pending(), 1)
+            ctl.cancel('closed')
+            assert.strictEqual(ctl.isSettled(), true)
+            assert.strictEqual(timer.pending(), 0)
+            await ctl.promise.then(() => assert.fail('應以closed拒絕'), (v) => assert.strictEqual(v, 'closed'))
+            order.length = 0
+            let c2 = kit.startSend({ conn, alive: () => true, id: 'a2', bytes: new Uint8Array(5), chunkBytes: 16384 })
+            assert.deepStrictEqual(order, ['send'])
+            c2.cancel('closed')
+            await c2.promise.catch(() => {})
+            assert.strictEqual(timer.pending(), 0)
         })
 
         it('cs.onConnect: conn缺成員 → 同步拋錯; emit之name不合 → 同步拋錯(兩端)', () => {

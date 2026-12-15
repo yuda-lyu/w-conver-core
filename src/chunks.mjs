@@ -72,6 +72,21 @@ function maxChunks(maxMessageBytes, chunkBytes) {
  * @returns {Object} 回傳{ promise, cancel(code), isSettled() }; opt不合時同步拋錯invalid opt.<鍵>: ...
  */
 function sendChunks(opt) {
+    let h = prepareSend(opt)
+    h.start()
+    return { promise: h.promise, cancel: h.cancel, isSettled: h.isSettled }
+}
+
+
+/**
+ * 同sendChunks之驗證與建立, 但不送出任何片段(內部使用, 不匯出於入口): 回傳{ promise, cancel(code), isSettled(), start() }, 呼叫start()才送出第一片(冪等; start之前已cancel者不送出)
+ *
+ * 供會期層先登記控制物件、再送第一片: 送第一片時(emit、trace)同步重入之呼叫者所見之登記簿已含該外送, 重入之取消、結束連線與名額判定皆作用得到
+ *
+ * @param {Object} opt 輸入設定物件(同sendChunks)
+ * @returns {Object} 回傳{ promise, cancel(code), isSettled(), start() }; opt不合時同步拋錯invalid opt.<鍵>: ...
+ */
+function prepareSend(opt) {
     if (!isPlainObj(opt)) {
         throw new Error('invalid opt: must be a readable object')
     }
@@ -246,17 +261,30 @@ function sendChunks(opt) {
         }
     }
 
-    if (total === 0) {
-        finish(false, ERR.PROTOCOL_ERROR)
-    }
-    else {
-        pump()
+    let started = false
+
+    //start, 送出第一片(冪等); 已落定者(start之前已cancel)不送出
+    function start() {
+        if (started) {
+            return
+        }
+        started = true
+        if (settled) {
+            return
+        }
+        if (total === 0) {
+            finish(false, ERR.PROTOCOL_ERROR)
+        }
+        else {
+            pump()
+        }
     }
 
     return {
         promise,
         cancel: (code) => finish(false, code),
         isSettled: () => settled,
+        start,
     }
 }
 
@@ -264,5 +292,6 @@ function sendChunks(opt) {
 export {
     splitBytes,
     maxChunks,
-    sendChunks
+    sendChunks,
+    prepareSend
 }

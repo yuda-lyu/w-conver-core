@@ -4,7 +4,7 @@ import getDiag from 'wsemi/src/getDiag.mjs'
 import isCallbackFun from 'wsemi/src/isCallbackFun.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
 import { ERR, ERR_CODES } from './protocol.mjs'
-import { sendChunks } from './chunks.mjs'
+import { prepareSend } from './chunks.mjs'
 import { authSecrets } from './authSecrets.mjs'
 import { pickTimer, isPosInt, isTimerMs, isChunkBytes, snapKeys, safeTrace, TIMER_MAX } from './_util.mjs'
 
@@ -118,9 +118,9 @@ function createKit(o, side) {
         catch (err) {}
     }
 
-    //diagAuth, 另以該請求之authorization(權杖)為秘密之diag(使用方之拋錯訊息含裸權杖時於細節亦遮罩)
-    function diagAuth(authorization) {
-        let ss = authSecrets(authorization)
+    //diagAuth, 另以所給之各authorization(權杖)為秘密之diag(使用方之拋錯訊息含裸權杖時於細節亦遮罩); 可給多個(如該呼叫自己之權杖與最近一次之權杖)
+    function diagAuth(...auths) {
+        let ss = [...new Set(auths.flatMap((a) => authSecrets(a)))]
         if (ss.length > 0 && typeof diag.with === 'function') {
             try {
                 return diag.with({ values: ss })
@@ -130,13 +130,13 @@ function createKit(o, side) {
         return diag
     }
 
-    //emitSafeD, 通知型事件: 逐一呼叫監聽者並各自隔離(同步拋錯與回傳之Promise拒絕皆不外洩); d為記錄監聽者失敗之diag
+    //emitSafeD, 通知型事件: 逐一呼叫監聽者並各自隔離(同步拋錯與回傳之Promise拒絕皆不外洩); d為記錄監聽者失敗之diag(細節為該錯誤本身, 其遮罩由d決定)
     //error事件之監聽者失敗只隔離不記錄(防遞迴)
     function emitSafeD(d, name, ...args) {
         evEmit(wo, name, args, {
-            funError: () => {
+            funError: (err) => {
                 if (name !== 'error') {
-                    callD(d, ERR.LISTENER_THREW, { code: name }, undefined, 'error')
+                    callD(d, ERR.LISTENER_THREW, { code: name }, () => err, 'error')
                     emitSafeD(diag, 'error', ERR.LISTENER_THREW)
                 }
             },
@@ -153,8 +153,9 @@ function createKit(o, side) {
         emitSafe('error', msg)
     }
 
-    //makeProgress, cbProgress({ prog, p, m })之包裝: 同m不倒退, 拋錯與拒絕只記一次診斷、不中斷; 非可用回呼回傳null
-    function makeProgress(cb) {
+    //makeProgress, cbProgress({ prog, p, m })之包裝: 同m不倒退, 拋錯與拒絕只記一次診斷(細節為該錯誤本身)、不中斷; 非可用回呼回傳null
+    //getD(選用)回傳記錄該診斷之diag(如另以該連線之權杖為秘密者, 與execute路徑同等之遮罩); 未給用預設diag
+    function makeProgress(cb, getD) {
         if (!isCallbackFun(cb)) {
             return null
         }
@@ -165,10 +166,17 @@ function createKit(o, side) {
                 return
             }
             last[m] = prog
-            let warn = () => {
+            let warn = (err) => {
                 if (!warned) {
                     warned = true
-                    callD(diag, 'cbProgress threw', undefined, undefined, 'warn')
+                    let d = diag
+                    if (typeof getD === 'function') {
+                        try {
+                            d = getD()
+                        }
+                        catch (err2) {}
+                    }
+                    callD(d, 'cbProgress threw', undefined, () => err, 'warn')
                 }
             }
             try {
@@ -178,7 +186,7 @@ function createKit(o, side) {
                 }
             }
             catch (err) {
-                warn()
+                warn(err)
             }
         }
     }
@@ -226,17 +234,20 @@ function createKit(o, side) {
     }
 
     /**
-     * 外送一則訊息之全部片段: 以conn.sendChunk送出; 落定時呼叫各片所回之release; 回傳sendChunks之控制物件
+     * 外送一則訊息之全部片段: 以conn.sendChunk送出; 落定時呼叫各片所回之release; 回傳控制物件
+     *
+     * 控制物件先交給x.register(h)登記(呼叫端之登記簿: 名額、取消對象、連線結束時之取消清單), 登記後才送出第一片:
+     * 送第一片時(conn.sendChunk、trace)同步重入者所見之登記簿已含該外送(不超過名額、取消與結束連線取消得到), 呼叫端不必於送出後補查補取消
      *
      * ack逾時(promise以'timeout'拒絕)者, 於呼叫端之落定處理器之後(微任務)再呼叫x.onTimeout(使該呼叫先以'timeout'落定, 再處置連線)
      *
-     * @param {Object} x 輸入{ conn, alive, id, bytes, chunkBytes, window, onAck, onTimeout }
+     * @param {Object} x 輸入{ conn, alive, id, bytes, chunkBytes, onAck, onTimeout, register }
      * @returns {Object} 回傳{ promise, cancel(code), isSettled() }
      */
     function startSend(x) {
         let rels = []
         let settled = false
-        let h = sendChunks({
+        let h = prepareSend({
             id: x.id,
             bytes: x.bytes,
             chunkBytes: x.chunkBytes,
@@ -282,7 +293,12 @@ function createKit(o, side) {
             }
         }
         h.promise.then(() => fin(null), fin)
-        return h
+        let ctl = { promise: h.promise, cancel: h.cancel, isSettled: h.isSettled }
+        if (typeof x.register === 'function') {
+            x.register(ctl) //先登記
+        }
+        h.start() //再送第一片
+        return ctl
     }
 
     //closeConn, 呼叫conn.close(reason)或conn.terminate(reason); reason限固定詞彙表(其餘以'disconnected'); 拋錯與拒絕不外洩

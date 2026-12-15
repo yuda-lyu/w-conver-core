@@ -32,9 +32,10 @@
 - 測試:`test/unit-protocol.test.mjs`(常數與詞彙表)、`test/unit-assembler.test.mjs`(自舊實作移植之回歸,含向量比對)、`test/unit-readSessionOpt.test.mjs`(範圍與預設).
 
 ### R-CR-05 遠端輸入不可信
-- 規則:遠端字串(id、func、meta之鍵)只當`Map`/`Set`之鍵;片標頭與hello逐項驗證(安全整數、依序、範圍);遠端值不進`error`事件與預設診斷;`decodeEnvelope`只接受`t`為自有鍵且屬`ENVELOPE_TYPES`、`id`合`RE_ID`者.
+- 規則:遠端字串(id、func、meta之鍵)只當`Map`/`Set`之鍵;片標頭與hello逐項驗證(安全整數、依序、範圍);遠端值不進`error`事件與預設診斷;`decodeEnvelope`只接受`t`為自有鍵且屬`ENVELOPE_TYPES`、`id`合`RE_ID`者; **非末片之長度下限**:多片訊息之非末片(`seq < total - 1`)長度須 ≥ `minChunk = Math.min(chunkBytes, MIN_CHUNK_BYTES)`,不足者`'protocol error'`並計違規(末片不限),片數上限`maxTotal = ceil(maxMessageBytes / minChunk)`與此下限共用同一個`minChunk`(協定版本2之合法送端非末片恆為`min(兩端chunkBytes)` ≥ 16384,不受影響); **回覆關聯id**:客戶端對進行中`execute`之id所組成之完整訊息只收`res`、`err`(封套id同片段id),封套為`push`者視同協定違規(回ack`'protocol error'`、該呼叫以`'protocol error'`落定、計一次違規、不發`serverPush`).
 - 盤點:`git grep --untracked -nE "\[(id|connKey|env\.id|meta\.id)\]\s*(=[^=]|\))" -- src`(以遠端字串當物件鍵之寫入;應無命中).
-- 測試:`test/unit-malicious.test.mjs`(畸形meta表24項、缺片、重送、`__proto__`id、hello表、惡意回覆封套)、`test/unit-envelope.test.mjs`.
+- 測試:`test/unit-malicious.test.mjs`(畸形meta表24項、缺片、重送、`__proto__`id、hello表、惡意回覆封套)、`test/unit-envelope.test.mjs`、`test/unit-assembler.test.mjs`(〈G2: 非末片之長度下限…〉6案:小`chunkBytes`時下限隨之變小、末片不限、片數上限與下限共用)、`test/unit-session-client.test.mjs`(〈G1: 進行中之execute收到id相同之push封套〉5案).
+- 盤點(非末片下限):`git grep -nE "minChunk" -- src/assembler.mjs`(下限判定與片數上限共用同一個`minChunk`);自`unit-assembler`之案內以小於`minChunk`之非末片為合法輸入者,須是以低階入口之小`chunkBytes`為前提(下限隨之變小).
 
 ### R-CR-06 全部計時器經注入之timer,且可由trace觀察
 - 規則:`setTimeout/clearTimeout`只出現於`src/_util.mjs`之全域後備(`pickTimer`),其餘一律`timer.setTimeout`;hello逾時、ack逾時、組裝逾時、閒置逾時皆有trace事件;連線關閉、呼叫落定、`stopSessions`、`cs.close`後`timer.pending()`為0.
@@ -47,8 +48,8 @@
 - 測試:`test/unit-isolation.test.mjs`(5種壞函數×各接點)、`test/unit-session-pair.test.mjs`(隨機丟片/斷線之永不懸置)、`test/unit-session-server.test.mjs`、`test/unit-session-client.test.mjs`.
 
 ### R-CR-08 診斷與秘密
-- 規則:診斷一律經wsemi `getDiag`(`funLog(label, safe, detail)`);該請求之`authorization`以`diag.with({ values })`加為秘密;`pm.reject`之值經`maskDiagErr`後才回給遠端,不可序列化者為`'handler error'`;`error`事件只發固定詞彙.
-- 測試:`test/unit-diag.test.mjs`(權杖與遠端func不出現於落定值、事件、診斷、trace);`test/unit-isolation.test.mjs`(`guard`之診斷:標籤與安全摘要不含例外文字,細節為例外本身(正向對照);預設出口(console)於`logDetail`為false時只輸出安全摘要、為true時含細節).
+- 規則:診斷一律經wsemi `getDiag`(`funLog(label, safe, detail)`);該請求之`authorization`以`diag.with({ values })`加為秘密;`pm.reject`之值經`maskDiagErr`後才回給遠端,不可序列化者為`'handler error'`;`error`事件只發固定詞彙; `authSecrets(authorization)`列全文、第一個空白之後者與最後一個空白之後者(後兩者至少4字元,回傳值去重),使`tokenType`內含空白(如`'My Scheme'`)時單獨出現之權杖亦被遮罩; 監聽者(`execute`以外)與`cbProgress`之失敗診斷之`getDetail`為錯誤本身,遮罩與`execute`路徑同等(客戶端區域之`emitSafe`以事件發出當時之`lastAuth`;`kit.makeProgress(cb, getD)`以該呼叫自己之`authorization`與`lastAuth`兩者〔權杖輪換後兩者不同,只遮後者會漏〕;伺服端`clientPush`與`execute`以該則請求之`authorization`; `connChange`與`pushAll`/`pushTo`之`cbProgress`無請求,用預設診斷);`error`事件之監聽者失敗只隔離不記錄(防遞迴).
+- 測試:`test/unit-diag.test.mjs`(權杖與遠端func不出現於落定值、事件、診斷、trace;〈G5: …〉6案:監聽者與`cbProgress`失敗之`detail`為錯誤本身且已遮罩、`error`監聽者失敗不記錄;`tokenType`含空白之端到端遮罩)、`test/unit-protocol.test.mjs`(`authSecrets`之全部組合,行為表(1)第5列);`test/unit-isolation.test.mjs`(`guard`之診斷:標籤與安全摘要不含例外文字,細節為例外本身(正向對照);預設出口(console)於`logDetail`為false時只輸出安全摘要、為true時含細節).
 - 斷言寫法:「不得出現某文字」類斷言之序列化一律用`test/tools/dumpAll.mjs`(`util.inspect`全深度),不用`JSON.stringify`——`JSON.stringify(Error)`得`{}`,對含`Error`之診斷細節恆真(F7);並須附正向對照(同一偵測方式看得到該文字).
 - 已知限制:核心只能遮罩其已知之權杖(`lastAuth`);`getToken`自己拋出之錯誤若在訊息內帶新權杖,核心認不得而無法遮罩(README〈身分驗證責任〉已寫明,使用方勿把權杖寫進錯誤訊息).
 
@@ -69,12 +70,12 @@
 - 測試:`test/unit-session-client.test.mjs`(行為表(11)第6、7、8、12列)、`test/unit-session-pair.test.mjs`、`test/unit-malicious.test.mjs`、`test/unit-reentry.test.mjs`(〈客戶端: 永久關閉與error監聽者之同步重入〉:F3(onDenied與3次違規各配`onDisconnect`兩種重入、`guard`→`lostConn`)、F4(重複`onDenied`、監聽者內再呼叫不遞迴、畸形片累計、`cs.close()`/`cs.shutdown`/違規之後才到之`onDenied`)).
 
 ### R-CR-13 資源上限與釋放
-- 規則:每連線與全體之組裝位元組與則數上限、外送視窗;連線結束(`onClose`)全數釋放並清計時器.**名額**(每連線`maxInflightPerConn`):`execute`請求自收到起占用,至其回覆之外送落定(全部片段獲ack、`cancel`停止、ack逾時、負ack或連線結束)才釋放(用戶端`push`無回覆,至驗證通過、發`clientPush`並回ack即釋放),即`admit`之上限以`st.inflight.size + st.replies.size`計,`reply`先登錄`st.replies`再釋放`st.inflight`(名額交棒,同步重入不見名額空出);`id`已在`st.inflight`或`st.replies`者以`'protocol error'`拒收並計違規(不覆寫傳送中之回覆);超額者ack`'too many pending'`(不計違規),故對端不回ack時外送片數、ack計時器與已編碼位元組之總量有界;`cancel`仍能停止傳送中之回覆.**外送上限**:推送(`pushAll`、`pushTo`)以`st.sends.size`計,達`maxInflightPerConn`時`'server busy'`;回覆不因外送上限被拒(數量已受名額約束).`teardown`標記後晚到之落定不再發`reply-dropped`(每請求至多一次).
+- 規則:每連線與全體之組裝位元組與則數上限、外送視窗;連線結束(`onClose`)全數釋放並清計時器.**名額**(每連線`maxInflightPerConn`):`execute`請求自收到起占用,至其回覆之外送落定(全部片段獲ack、`cancel`停止、ack逾時、負ack或連線結束)才釋放(用戶端`push`無回覆,至驗證通過即釋放: **先釋放名額,再發`clientPush`並回ack**),即`admit`之上限以`st.inflight.size + st.replies.size`計,`reply`先登錄`st.replies`再釋放`st.inflight`(名額交棒,同步重入不見名額空出);`id`已在`st.inflight`或`st.replies`者以`'protocol error'`拒收並計違規(不覆寫傳送中之回覆);超額者ack`'too many pending'`(不計違規),故對端不回ack時外送片數、ack計時器與已編碼位元組之總量有界;`cancel`仍能停止傳送中之回覆.**外送上限**:推送(`pushAll`、`pushTo`)以`st.sends.size`計,達`maxInflightPerConn`時`'server busy'`;回覆不因外送上限被拒(數量已受名額約束),外送控制物件先登記於`st.sends`才送第一片(R-CR-24).**每連線最多可留之片段物件數**(組裝中之訊息只留非末片,末片到齊即組裝交付):`min(floor(maxPendingBytesPerConn / minChunk), maxPendingPerConn * (maxTotal - 1))`,其中`minChunk = min(chunkBytes, MIN_CHUNK_BYTES)`、`maxTotal = ceil(maxMessageBytes / minChunk)`(R-CR-05).`teardown`標記後晚到之落定不再發`reply-dropped`(每請求至多一次).
 - 盤點:`git grep --untracked -nE "st\.replies|st\.inflight|st\.sends" -- src/sessionServer.mjs`(`admit`、`reply`、`teardown`、`cancel`、推送各站點).
 - 測試:`test/unit-assembler.test.mjs`、`test/unit-chunks.test.mjs`、`test/unit-malicious.test.mjs`(大量未完成後斷線)、`test/unit-session-server.test.mjs`(〈名額: 請求自收到起占用, 至其回覆外送落定才釋放〉:F1①3倍請求有界且超額`'too many pending'`、F1②同id、F1③名額恢復(ack、多片、cancel、負ack、連線結束)、每連線獨立、F2每請求至多一次`reply-dropped`).
 
 ### R-CR-14 行為表逐列有測試
-- 規則:`test/tools/rows.txt`列出行為表(1)～(11)之全部94列;每列至少一個測試,於測試檔內以註解`§7.3(n) 第 k 列`標明;標註不得出現於清單外.
+- 規則:`test/tools/rows.txt`列出行為表(1)～(11)之全部95列;每列至少一個測試,於測試檔內以註解`§7.3(n) 第 k 列`標明;標註不得出現於清單外.
 - 盤點:`node test/tools/checkRows.mjs`(離開碼0為全部對上).
 - 測試:`test/unit-rows.test.mjs`(含以植入缺漏與多餘驗盤點工具本身).
 
@@ -92,12 +93,12 @@
 - 測試:`test/unit-entry.test.mjs`(po快照、`errs`之複製與凍結(F5)、attach之opt檢查).
 
 ### R-CR-18 重入安全與落定順序
-- 規則:對使用者與轉接層函數(`conn.sendChunk`、`sendControl`、`close`、`terminate`、`ack`、監聽者、`trace`、`verifyConn`、`getToken`)之呼叫皆可能同步重入本模組(如於`sendChunk`內呼叫`cs.onDisconnect`、`cs.close()`或`h.onClose()`): ①狀態先登錄再送出,送出後補查連線仍有效; ②終態先記後發(`failPermanent`先記`closedCode`再發`error`,`error`監聽者呼叫`cs.close()`不改寫原因;已永久關閉者`failPermanent`再入無作用,故監聽者內再呼叫`onDenied`或累計違規不遞迴、不重發`error`;連線尚未收尾時之`onDisconnect`改走永久關閉之收尾,見R-CR-12); ③逾時、取消先落定本地終態再通知對端(`settle`先於`sendCancel`); ④已無連線時遲到之資料片靜默丟棄(不回ack、不計違規); ⑤內部非預期例外由`guard`記`'internal error'`診斷並結束該連線,不外洩; ⑥`trace`回呼經`safeTrace`隔離(拋錯與被拒絕之Promise皆不影響狀態推進).
+- 規則:對使用者與轉接層函數(`conn.sendChunk`、`sendControl`、`close`、`terminate`、`ack`、監聽者、`trace`、`verifyConn`、`getToken`)之呼叫皆可能同步重入本模組(如於`sendChunk`內呼叫`cs.onDisconnect`、`cs.close()`或`h.onClose()`): ①狀態先登錄再送出(外送之控制物件先登記再送**第一片**,見R-CR-24;不再以「送出後補查連線仍有效、無效則補取消」彌補順序); ②終態先記後發(`failPermanent`先記`closedCode`再發`error`,`error`監聽者呼叫`cs.close()`不改寫原因;已永久關閉者`failPermanent`再入無作用,故監聽者內再呼叫`onDenied`或累計違規不遞迴、不重發`error`;連線尚未收尾時之`onDisconnect`改走永久關閉之收尾,見R-CR-12); ③逾時、取消先落定本地終態再通知對端(`settle`先於`sendCancel`); ④已無連線時遲到之資料片靜默丟棄(不回ack、不計違規); ⑤內部非預期例外由`guard`記`'internal error'`診斷並結束該連線,不外洩; ⑥`trace`回呼經`safeTrace`隔離(拋錯與被拒絕之Promise皆不影響狀態推進).
 - 盤點:`git grep --untracked -nE "guard\(|failPermanent\(|safeTrace\(|settle\(false" -- src`(站點全集:伺服端`onHello`、`onChunk`、`onViolation`、`onClose`與驗證之then處理器皆經`guard(st, …)`; 客戶端`onChunk`、`onViolation`經`guard(…)`; 其餘入口只呼叫隔離後之`kit.*`).
-- 測試:`test/unit-reentry.test.mjs`、`test/unit-isolation.test.mjs`(含`guard`之內部例外不外洩)、`test/unit-session-server.test.mjs`、`test/unit-session-client.test.mjs`.
+- 測試:`test/unit-reentry.test.mjs`(含〈G6: 外送之控制物件先登記再送第一片〉11案)、`test/unit-isolation.test.mjs`(含`guard`之內部例外不外洩)、`test/unit-session-server.test.mjs`、`test/unit-session-client.test.mjs`.
 
 ### R-CR-19 轉接層鉤子與關閉語意
-- 規則:①兩端各有`onViolation`(轉接層收到無法解成片段之訊框時呼叫,與組裝層之違規共用同一計數,累計3次伺服端以`'protocol error'`關閉連線、客戶端永久關閉); ②`verify-late` trace(連線驗證或逐則驗證之結果晚於連線結束或`stopSessions`者丟棄); ③核心呼叫用戶端`conn.close(reason)`恆表示永久關閉、`conn.terminate(reason)`恆表示暫時中斷; ④`stopSessions`不呼叫既有連線之`close`(只清核心狀態),其後之`attach`才由核心以`close('disconnected by server')`拒絕; ⑤伺服端hello計時自`attach`起算並涵蓋`verifyConn`,逾時以`terminate`結束並發`error('protocol error')`; 客戶端hello計時自`onConnect`起算,逾時視同hello不合而永久關閉; ⑥伺服端hello送出同步失敗者不公告ready,以`terminate('disconnected')`結束.
+- 規則:①兩端各有`onViolation`(轉接層收到無法解成片段之訊框時呼叫,與組裝層之違規共用同一計數,累計3次伺服端以`'protocol error'`關閉連線、客戶端永久關閉); ②`verify-late` trace(連線驗證或逐則驗證之結果晚於連線結束或`stopSessions`者丟棄); ③核心呼叫用戶端`conn.close(reason)`表示永久關閉、`conn.terminate(reason)`恆表示暫時中斷(唯`terminate`未提供時,ack逾時等暫時中斷亦改以`close('timeout')`等傳入,故核心傳給`conn.close`之原因含`'timeout'`); ④`stopSessions`不呼叫既有連線之`close`(只清核心狀態),其後之`attach`才由核心以`close('disconnected by server')`拒絕; ⑤伺服端hello計時自`attach`起算並涵蓋`verifyConn`,逾時以`terminate`結束並發`error('protocol error')`; 客戶端hello計時自`onConnect`起算,逾時視同hello不合而永久關閉; ⑥伺服端hello送出同步失敗者不公告ready,以`terminate('disconnected')`結束.
 - 盤點:`git grep --untracked -nE "onViolation|verify-late|hello-timeout" -- src`.
 - 測試:`test/unit-session-server.test.mjs`、`test/unit-session-client.test.mjs`、`test/unit-session-pair.test.mjs`、`test/unit-malicious.test.mjs`.
 
@@ -115,6 +116,16 @@
 - 規則:會期之驅動迴圈(客戶端`drive`:排隊→取權杖→編碼→送出)不得因移除`await`或條件反轉而同步旋轉; 此類缺陷會凍結事件迴圈,mocha之逾時計時器亦不觸發,一般`it`偵測不到.
 - 盤點:`test/tools/hangScenario.mjs`內情境全集(排隊後握手、跨重連排隊、取權杖失敗、取權杖中被關閉、輸入不可序列化(BigInt)、排隊中中止、不合之hello落定排隊).
 - 測試:`test/unit-hang-guard.test.mjs`以子行程(`spawnSync`加15秒限時)跑情境腳本,逐行比對輸出(`OK <情境名>`…`DONE`); 子行程逾時或輸出不符即失敗.
+
+### R-CR-23 閒置計時之重設只由使該呼叫前進者觸發
+- 規則:客戶端呼叫之閒置計時(`rec.activity()`)只在「該呼叫確實前進」時重設,不得因收到合法而不使呼叫前進之訊息而重設(否則對端可反覆送此類訊息使呼叫永不落定,與〈失敗通道〉之永不懸置不符).站點全集3處:①`call`建立時(開始計時); ②上傳之`onAck`(每片獲ack推進上傳,片數受`maxChunks`約束); ③`handleChunk`之回覆片段(片段id為進行中`execute`之id者: 每片被組裝器接受才重設,片數受`maxTotal`與`partialTtlMs`約束; 完整訊息則必使該呼叫落定——`res`/`err`以其內容落定、`push`或其他不合者以`'protocol error'`落定並計違規——故反覆送完整訊息不能延長閒置計時).
+- 盤點:`git grep -nE "\bactivity\b" -- src`(4處:1處定義`activity: () =>`加3處呼叫`rec.activity()`; 新增站點須說明其前進之理由).
+- 測試:`test/unit-session-client.test.mjs`(〈G1: 進行中之execute收到id相同之push封套〉:反覆送push使呼叫以`'protocol error'`落定、一般推送(自產id)於呼叫進行中照常送達且不影響閒置計時、多片push、push類呼叫不受影響).
+
+### R-CR-24 外送之控制物件先登記、再送第一片
+- 規則:兩端外送(`sendChunks`之控制物件)皆先登記(伺服端`st.sends`與回覆之`st.replies`/名額交棒; 客戶端`outs`與呼叫之`sender`)、再送第一片: `src/chunks.mjs`之內部`prepareSend(opt)`建立控制物件(不送片,回傳`{ promise, cancel, isSettled, start }`,`start()`冪等且已落定者為無操作),`_kit.startSend(x)`先呼叫`x.register(ctl)`再`start()`; 公開之`sendChunks(opt)`為`prepareSend`加`start()`之薄包裝,用法與行為不變(`prepareSend`不自入口匯出). 第一片仍於同一個同步流程內送出(不經微任務). 由此於第一片送出之同步流程內(`conn.sendChunk`、`trace`之`send-chunk`)重入者(再`pushTo`、`cancel`、結束連線、`settle`)所見之登記簿已含該外送,不必於送出後補查連線是否仍有效再補取消.
+- 盤點:`git grep -nE "sendChunks\(|prepareSend\(|startSend\(" -- src`(全集:`chunks.mjs`之`sendChunks`包裝與`prepareSend`定義; `_kit.startSend`為唯一呼叫`prepareSend`處; 呼叫`startSend`者: 伺服端`sendOf`〔←`pushOne`、`reply`〕、客戶端`startOut`〔←`call`、`sendCancel`〕共3處,皆帶`register`).
+- 測試:`test/unit-reentry.test.mjs`(〈G6〉:伺服端`pushTo`於`send-chunk`與`conn.sendChunk`內重入(`maxInflightPerConn: 1`時第二則`'server busy'`)、`pushAll`重入、回覆於第一片即取消、名額交棒、`sendChunk`內同步結束連線後`timer.pending()`為0〔伺服端`pushTo`、回覆;客戶端`execute`之`cs.close()`、`signal`中止、`cancel`〕); `test/unit-chunks.test.mjs`(`sendChunks`行為不變).
 
 ## 三、設計決定(2026-12-15,依主控覆寫)
 
