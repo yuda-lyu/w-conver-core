@@ -1,12 +1,12 @@
-# w-convercr
+# w-conver-core
 A transport-agnostic protocol and session core of w-conver (protocol 2) for nodejs and browser.
 
 ![language](https://img.shields.io/badge/language-JavaScript-orange.svg) 
-[![npm version](http://img.shields.io/npm/v/w-convercr.svg?style=flat)](https://npmjs.org/package/w-convercr) 
-[![license](https://img.shields.io/npm/l/w-convercr.svg?style=flat)](https://npmjs.org/package/w-convercr) 
-[![npm download](https://img.shields.io/npm/dt/w-convercr.svg)](https://npmjs.org/package/w-convercr) 
-[![npm download](https://img.shields.io/npm/dm/w-convercr.svg)](https://npmjs.org/package/w-convercr) 
-[![jsdelivr download](https://img.shields.io/jsdelivr/npm/hm/w-convercr.svg)](https://www.jsdelivr.com/package/npm/w-convercr)
+[![npm version](http://img.shields.io/npm/v/w-conver-core.svg?style=flat)](https://npmjs.org/package/w-conver-core) 
+[![license](https://img.shields.io/npm/l/w-conver-core.svg?style=flat)](https://npmjs.org/package/w-conver-core) 
+[![npm download](https://img.shields.io/npm/dt/w-conver-core.svg)](https://npmjs.org/package/w-conver-core) 
+[![npm download](https://img.shields.io/npm/dm/w-conver-core.svg)](https://npmjs.org/package/w-conver-core) 
+[![jsdelivr download](https://img.shields.io/jsdelivr/npm/hm/w-conver-core.svg)](https://www.jsdelivr.com/package/npm/w-conver-core)
 
 ## 定位
 與傳輸無關之w-conver協定與會期核心
@@ -14,9 +14,9 @@ A transport-agnostic protocol and session core of w-conver (protocol 2) for node
 ## 何時用 / 不適用
 - 適用:要為某種傳輸(WebSocket、socket.io、MessagePort、行程間管道等)實作w-conver協定2之轉接層時,由本套件提供協定、分片與組裝、握手、請求與回覆、推送、取消、逾時、違規處置與資源上限,轉接層只負責收發位元組、ack與連線生命週期
 - 適用:要在記憶體內(測試、同行程之兩端)以假傳輸驗證協定行為
-- 不適用:要直接用socket.io收發請用`w-conversi`;要直接用原生WebSocket(`ws`)請用`w-converws`——兩者各自提供完整之伺服端與用戶端,不必自寫轉接層
+- 不適用:要直接用socket.io收發請用`w-conver-socketio`;要直接用原生WebSocket(`ws`)請用`w-conver-ws`——兩者各自提供完整之伺服端與用戶端,不必自寫轉接層
 - 不適用:本套件不建立任何連線、不監聽埠、不重連、不送心跳,也不驗證身分(見〈身分驗證責任〉)
-- 不適用:一次性HTTP請求或大檔上傳下載請用`w-converhp`
+- 不適用:一次性HTTP請求或大檔上傳下載請用`w-conver-hapi`
 
 ## API 一覽
 <!-- wpt:api:start files=WConvercr.mjs -->
@@ -41,10 +41,10 @@ A transport-agnostic protocol and session core of w-conver (protocol 2) for node
 
 ### Using npm(ES6 module):
 ```alias
-npm i w-convercr
+npm i w-conver-core
 ```
 
-匯入:`import { createServerSession, createClientSession, readSessionOpt } from 'w-convercr/src/WConvercr.mjs'`;瀏覽器(UMD)為`dist/w-convercr.umd.js`,全域名稱`w-convercr`。入口只有具名匯出,無預設匯出;僅依賴`wsemi`(以深層路徑匯入),不使用`events`、`ws`、`socket.io`、Node內建模組與瀏覽器專屬全域,Node.js與瀏覽器皆可用。
+匯入:`import { createServerSession, createClientSession, readSessionOpt } from 'w-conver-core/src/WConvercr.mjs'`;瀏覽器(UMD)為`dist/w-convercr.umd.js`,全域名稱`w-convercr`。入口只有具名匯出,無預設匯出;僅依賴`wsemi`(以深層路徑匯入),不使用`events`、`ws`、`socket.io`、Node內建模組與瀏覽器專屬全域,Node.js與瀏覽器皆可用。
 
 ## 用法
 
@@ -53,7 +53,7 @@ npm i w-convercr
 ```alias
 import evem from 'wsemi/src/evem.mjs'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
-import { readSessionOpt, createServerSession, createClientSession } from 'w-convercr/src/WConvercr.mjs'
+import { readSessionOpt, createServerSession, createClientSession } from 'w-conver-core/src/WConvercr.mjs'
 
 //兩端之事件實例與會期(opt只經readSessionOpt讀取一次; 轉接層專屬之鍵請以同一個rd另讀)
 let wsrv = evem()
@@ -133,7 +133,7 @@ ss.stopSessions()
 
 ## 轉接層須實作之介面
 
-轉接層(如`w-conversi`、`w-converws`)把一種傳輸接到本套件之兩個會期物件。本套件不呼叫任何傳輸API,只呼叫轉接層交來之`conn`物件;`conn`之呼叫與回傳值一律被隔離(拋錯、回傳被拒絕之Promise皆不外洩)。
+轉接層(如`w-conver-socketio`、`w-conver-ws`)把一種傳輸接到本套件之兩個會期物件。本套件不呼叫任何傳輸API,只呼叫轉接層交來之`conn`物件;`conn`之呼叫與回傳值一律被隔離(拋錯、回傳被拒絕之Promise皆不外洩)。
 
 ### 伺服端`conn`(交給`ss.attach(conn, opt)`)
 
@@ -259,4 +259,4 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 - 對端行為之收緊(協定版本不變; 協定版本2之合法對端不受影響): 多片訊息之非末片短於`Math.min(chunkBytes, MIN_CHUNK_BYTES)`者, `createAssembler`與兩端會期層以`'protocol error'`拒收並計違規(原只要求`1 ≤ 長度 ≤ chunkBytes`); 用戶端於進行中之`execute`收到片段`id`與封套`id`皆為該`execute`之`id`、封套種類為`push`之訊息, 以`'protocol error'`落定該呼叫並計違規(原會重設該呼叫之閒置逾時而不使其前進)。`sendChunks`之用法不變。
 
 ## Documentation
-[JSDoc](https://yuda-lyu.github.io/w-convercr/docs/)
+[JSDoc](https://yuda-lyu.github.io/w-conver-core/docs/)

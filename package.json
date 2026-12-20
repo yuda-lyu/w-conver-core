@@ -1,6 +1,6 @@
 {
-  "name": "w-convercr",
-  "version": "1.0.6",
+  "name": "w-conver-core",
+  "version": "1.0.7",
   "description": "與傳輸無關之w-conver協定與會期核心",
   "main": "dist/w-convercr.umd.js",
   "dependencies": {
@@ -15,7 +15,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yuda-lyu/w-convercr.git"
+    "url": "git+https://github.com/yuda-lyu/w-conver-core.git"
   },
   "keywords": [
     "protocol",
