@@ -1,10 +1,10 @@
 {
   "name": "w-conver-core",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "與傳輸無關之w-conver協定與會期核心",
   "main": "dist/w-convercr.umd.js",
   "dependencies": {
-    "wsemi": "^1.9.119"
+    "wsemi": "^1.9.120"
   },
   "devDependencies": {
     "w-package-tools": "^1.1.41"
