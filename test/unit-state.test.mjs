@@ -306,7 +306,7 @@ describe('unit-state', function() {
             assert.deepEqual([fc.closes, fc.terminates], [[], []])
         })
 
-        it('送hello時他連線同步結束而其公告已含本連線: 本連線其後送出失敗者再公告一次, 最後公告之清單即現況', () => {
+        it('送hello時他連線同步結束: 其公告不含本連線(hello尚未送出); 本連線其後送出失敗者始終未列入, 最後公告之清單即現況', () => {
             let m = mkServer()
             let h1 = m.ss.attach(createFakeConn({ id: 'k1' }).conn, { verified: true })
             m.ss.attach(createFakeConn({
@@ -316,8 +316,40 @@ describe('unit-state', function() {
                     throw new Error('boom')
                 }
             }).conn, { verified: true })
-            assert.deepEqual(evs(m, 'connChange'), [['connChange', ['k1']], ['connChange', ['k2']], ['connChange', []]])
+            assert.deepEqual(evs(m, 'connChange'), [['connChange', ['k1']], ['connChange', []], ['connChange', []]])
             assert.deepEqual(m.ss.connIds(), [])
+        })
+
+        it('送hello時他連線同步結束: 本連線其後送出成功者由其自己之公告列入', async() => {
+            for (let verified of [true, false]) {
+                let m = mkServer()
+                let h1 = m.ss.attach(createFakeConn({ id: 'k1' }).conn, { verified: true })
+                let h2 = m.ss.attach(createFakeConn({ id: 'k2', sendControl: () => h1.onClose() }).conn, { verified })
+                if (!verified) {
+                    h2.onHello({ v: 2, authorization: '' })
+                    await idle()
+                }
+                assert.deepEqual(evs(m, 'connChange'), [['connChange', ['k1']], ['connChange', []], ['connChange', ['k2']]])
+                assert.deepEqual(m.ss.connIds(), ['k2'])
+                h2.onClose()
+                assert.deepEqual(evs(m, 'connChange').slice(3), [['connChange', []]])
+            }
+        })
+
+        it('送hello時他連線同步加入: 其公告只含hello已送出者(依連線加入順序), 本連線由其自己之公告列入', () => {
+            let m = mkServer()
+            let during = null
+            m.ss.attach(createFakeConn({ id: 'k1' }).conn, { verified: true })
+            m.ss.attach(createFakeConn({
+                id: 'k2',
+                sendControl: () => {
+                    m.ss.attach(createFakeConn({ id: 'k3' }).conn, { verified: true })
+                    during = m.ss.connIds()
+                }
+            }).conn, { verified: true })
+            assert.deepEqual(evs(m, 'connChange'), [['connChange', ['k1']], ['connChange', ['k1', 'k3']], ['connChange', ['k1', 'k2', 'k3']]])
+            assert.deepEqual(during, ['k1', 'k2', 'k3']) //connIds為可收送資料片者, 送hello之期間即含該連線
+            assert.deepEqual(m.ss.connIds(), ['k1', 'k2', 'k3'])
         })
 
         it('對照: 送hello時connIds已含該連線; 公告後結束者發connChange各一次', () => {

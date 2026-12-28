@@ -55,6 +55,8 @@ function createClientSession(o) {
     let waiters = new Set() //等待hello之呼叫
     let outs = new Set() //本次連線上之cancel外送(不屬任一呼叫, 連線結束時一併取消)
     let lastAuth = '' //最近一次取得之authorization, 列為診斷細節之秘密
+    let authFailed = false //最近一次getAuthorization(握手之權杖)已失敗: 其後之shutdown、close以此為終態原因; 再次呼叫時清除
+    let authSeq = 0 //getAuthorization之呼叫序號: 重疊呼叫時較舊者之結果可晚到, 只有最近一次者可改authFailed
 
     //emitSafe, 通知型事件(connOpen、connClose、connReconnect、error、cs.emit所發者): 監聽者失敗之診斷細節另遮罩最近一次之權杖(與serverPush同等)
     function emitSafe(name, ...args) {
@@ -99,6 +101,7 @@ function createClientSession(o) {
 
     /**
      * 永久關閉(冪等; 首個code為準): 在途、排隊與等待hello之呼叫全以code落定, 現有連線以conn.close(code)關閉並發connClose
+     * 握手之權杖取得失敗(getAuthorization已reject)後才呼叫者, 該失敗為首個原因, 以'getToken failed'落定而不論所給之code(含error監聽者內呼叫cs.close()); 轉接層再次呼叫getAuthorization者不在此限; execute、push逐則取權杖之失敗只落定該呼叫, 不是會期之終態原因
      *
      * @memberof WConvercr
      * @function shutdown
@@ -107,7 +110,8 @@ function createClientSession(o) {
      */
     function shutdown(code) {
         if (closedCode === null) {
-            closedCode = ERR_CODES.indexOf(code) >= 0 ? code : ERR.DISCONNECTED
+            let c = authFailed ? ERR.GET_TOKEN_FAILED : code //已發生之首個原因
+            closedCode = ERR_CODES.indexOf(c) >= 0 ? c : ERR.DISCONNECTED
         }
         let cn = conn
         conn = null
@@ -406,8 +410,8 @@ function createClientSession(o) {
                             return
                         }
                         if (r.failed) {
+                            rec.settle(false, ERR.GET_TOKEN_FAILED) //先落定再通知: error監聽者內同步關閉者不改寫本呼叫之原因
                             emitErrorAuth(ERR.GET_TOKEN_FAILED, () => r.err)
-                            rec.settle(false, ERR.GET_TOKEN_FAILED)
                             return
                         }
                         authorization = r.authorization
@@ -466,14 +470,21 @@ function createClientSession(o) {
 
     /**
      * 取得authorization字串(`${tokenType} ${token}`): 呼叫po.getToken, 其回傳非字串者以空字串組之
+     * 失敗時本函數不關閉會期(由轉接層決定重試或cs.shutdown), 惟其後(含error監聽者內)之關閉以'getToken failed'為終態原因, 直到再次呼叫本函數; 重疊呼叫者以最近一次之結果為準, 較舊者晚到之失敗照發error並reject而不影響終態原因
      *
      * @memberof WConvercr
      * @function getAuthorization
      * @returns {Promise} 回傳Promise, resolve authorization字串; getToken拋錯或reject時發error('getToken failed')並reject'getToken failed'
      */
     function getAuthorization() {
+        authFailed = false
+        authSeq += 1
+        let seq = authSeq
         return readAuthorization().then((r) => {
             if (r.failed) {
+                if (seq === authSeq) {
+                    authFailed = true //先記下原因再通知
+                }
                 emitErrorAuth(ERR.GET_TOKEN_FAILED, () => r.err)
                 return Promise.reject(ERR.GET_TOKEN_FAILED)
             }

@@ -1,6 +1,7 @@
 import assert from 'assert'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
 import { readSessionOpt } from '../src/readSessionOpt.mjs'
+import * as WConvercr from '../src/WConvercr.mjs'
 
 
 //本檔對應行為表(9)readSessionOpt(與傳輸無關, 不開埠、不用固定等待)
@@ -1181,6 +1182,64 @@ describe('unit-readSessionOpt', function() {
 
     })
 
+
+    describe('SESSION_OPT_KEYS(本函數於各端所讀之全部鍵)', function() {
+
+        let SESSION_OPT_KEYS = WConvercr.SESSION_OPT_KEYS
+
+        //readKeysOf, 以記錄讀取之rd替身取得該端實際讀取之鍵(含已移除之鍵與debug以外之全部讀取方法)
+        function readKeysOf(side) {
+            let got = new Set()
+            let rd = getOptReader(TAG, {})
+            let spy = (...a) => {
+                got.add(a[0])
+                return rd(...a)
+            }
+            for (let k of ['int', 'num', 'status', 'read', 'warn', 'strict', 'strictInt']) {
+                spy[k] = (...a) => {
+                    got.add(a[0])
+                    return rd[k](...a)
+                }
+            }
+            spy.debug = rd.debug
+            readSessionOpt(spy, side)
+            return [...got].sort()
+        }
+
+        it('兩端各為字串陣列且不重複, 恰為該端實際讀取之鍵(含已移除之鍵)', function() {
+            assert.deepStrictEqual(Object.keys(SESSION_OPT_KEYS), ['server', 'client'])
+            for (let side of SIDES) {
+                let ks = SESSION_OPT_KEYS[side]
+                assert.ok(Array.isArray(ks))
+                assert.strictEqual(new Set(ks).size, ks.length, side)
+                assert.deepStrictEqual([...ks].sort(), readKeysOf(side), side)
+            }
+            assert.ok(SESSION_OPT_KEYS.client.includes('token'))
+            assert.ok(!SESSION_OPT_KEYS.server.includes('token'))
+            assert.ok(SIDES.every((side) => SESSION_OPT_KEYS[side].includes('strSplitLength')))
+        })
+
+        it('整體與各端之陣列皆凍結(使用端不得改動共用之清單)', function() {
+            assert.ok(Object.isFrozen(SESSION_OPT_KEYS))
+            assert.ok(SIDES.every((side) => Object.isFrozen(SESSION_OPT_KEYS[side])))
+        })
+
+        it('作為getOptReader之known: 該端全部鍵皆不被提示, 其餘鍵(拼錯者)被提示', function() {
+            for (let side of SIDES) {
+                getOptReader.resetWarned()
+                let msgs = []
+                let opt = { debug: true, funLog: (m) => msgs.push(m), prot: 1 }
+                for (let k of SESSION_OPT_KEYS[side]) {
+                    if (k !== 'funLog') {
+                        opt[k] = undefined
+                    }
+                }
+                getOptReader(TAG, opt, { known: SESSION_OPT_KEYS[side] })
+                assert.deepStrictEqual(msgs, [`[${TAG}] invalid opt.prot: unknown option, ignored`], side)
+            }
+        })
+
+    })
 
     describe('rd與side之檢查', function() {
 

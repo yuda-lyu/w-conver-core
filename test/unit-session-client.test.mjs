@@ -2502,6 +2502,149 @@ describe('unit-session-client', function() {
             }
         })
 
+        //§7.3(11) 第 14 列(R-CR-18: 已發生之終止原因先定案再通知)
+        it('getAuthorization() 失敗後, 於通知中(error 監聽者、funLog)或其後才呼叫 close()、shutdown(任一原因)者, 終態皆為 getToken failed(不改寫已發生之原因)', async() => {
+            let boom = () => {
+                throw new Error('x')
+            }
+            for (let how of ['close', 'shutdown']) {
+                for (let where of ['error', 'funLog', 'after']) {
+                    let t = null
+                    let end = () => how === 'close' ? t.cs.close() : t.cs.shutdown('disconnected')
+                    let funLog = (label) => {
+                        if (where === 'funLog' && label === 'getToken failed') {
+                            end()
+                        }
+                    }
+                    t = setup({ connect: false, opt: { getToken: boom, funLog } })
+                    if (where === 'error') {
+                        t.wo.on('error', end)
+                    }
+                    let waiting = track(t.cs.execute('f', 1)) //等候hello
+                    await rejects(track(t.cs.getAuthorization()), 'getToken failed')
+                    if (where === 'after') {
+                        assert.strictEqual(waiting.state, 'pending') //失敗本身不關閉會期: 由轉接層決定
+                        end()
+                    }
+                    await rejects(waiting, 'getToken failed', `${how} ${where} 等候中`)
+                    await rejects(track(t.cs.execute('g', 1)), 'getToken failed', `${how} ${where} 其後`)
+                    assert.deepStrictEqual(evOf(t, 'error'), [['getToken failed']])
+                }
+            }
+        })
+
+        //§7.3(11) 第 14 列
+        it('getAuthorization() 失敗後再次呼叫(轉接層重試)者, 先前之失敗不再決定終態: 其後 close() 之終態為 closed', async() => {
+            for (let when of ['resolved', 'pending']) {
+                let bad = true
+                let t = setup({
+                    connect: false,
+                    opt: {
+                        getToken: () => {
+                            if (bad) {
+                                throw new Error('x')
+                            }
+                            return 'tk'
+                        }
+                    }
+                })
+                await rejects(track(t.cs.getAuthorization()), 'getToken failed')
+                bad = false
+                let again = track(t.cs.getAuthorization())
+                if (when === 'resolved') {
+                    await resolves(again, 'Bearer tk')
+                }
+                t.cs.close()
+                await rejects(track(t.cs.execute('g', 1)), 'closed', when)
+                await resolves(again, 'Bearer tk')
+            }
+        })
+
+        //§7.3(11) 第 14 列
+        it('getAuthorization() 重疊呼叫: 只有最近一次之結果決定「取權杖失敗」之狀態; 較舊者晚到之失敗照發 error 而不改寫其後之終態', async() => {
+            //newer: 較新一次於舊者落定前之狀態; older: 較舊一次之結果; end: 何時關閉(較舊者成功時不發error, 無error一格)
+            let cases = [
+                ['resolved', 'rejected', 'error'],
+                ['resolved', 'rejected', 'after'],
+                ['resolved', 'resolved', 'after'],
+                ['pending', 'rejected', 'error'],
+                ['pending', 'rejected', 'after'],
+                ['pending', 'resolved', 'after'],
+                ['rejected', 'rejected', 'error'],
+                ['rejected', 'rejected', 'after'],
+                ['rejected', 'resolved', 'after'],
+            ]
+            for (let [newer, older, end] of cases) {
+                let lb = `${newer} ${older} ${end}`
+                let gs = []
+                let getToken = () => new Promise((resolve, reject) => {
+                    gs.push({ resolve, reject })
+                })
+                let t = setup({ hello: false, opt: { getToken } })
+                let waiting = track(t.cs.execute('f', 1)) //等候hello
+                let p1 = track(t.cs.getAuthorization())
+                let p2 = track(t.cs.getAuthorization())
+                await idle()
+                assert.strictEqual(gs.length, 2, lb)
+                if (newer === 'resolved') {
+                    gs[1].resolve('new')
+                    await resolves(p2, 'Bearer new', lb)
+                }
+                else if (newer === 'rejected') {
+                    gs[1].reject(new Error('x'))
+                    await rejects(p2, 'getToken failed', lb)
+                }
+                let n = evOf(t, 'error').length
+                assert.strictEqual(n, newer === 'rejected' ? 1 : 0, lb)
+                if (end === 'error') {
+                    t.wo.on('error', () => t.cs.close())
+                }
+                if (older === 'rejected') {
+                    gs[0].reject(new Error('x'))
+                    await rejects(p1, 'getToken failed', lb)
+                }
+                else {
+                    gs[0].resolve('old')
+                    await resolves(p1, 'Bearer old', lb)
+                }
+                assert.deepStrictEqual(evOf(t, 'error').slice(n), older === 'rejected' ? [['getToken failed']] : [], lb)
+                if (end === 'after') {
+                    assert.strictEqual(waiting.state, 'pending', lb)
+                    t.cs.close()
+                }
+                let code = newer === 'rejected' ? 'getToken failed' : 'closed'
+                await rejects(waiting, code, lb)
+                await rejects(track(t.cs.execute('g', 1)), code, lb)
+                assert.deepStrictEqual(t.fc.closes, [code], lb) //終態原因即交給conn.close者
+                assert.deepStrictEqual(evOf(t, 'connClose'), [[code]], lb)
+            }
+        })
+
+        //§7.3(11) 第 14 列
+        it('逐則請求之 getToken 失敗: 該呼叫先落定再通知, error 監聽者內同步 close() 者該呼叫仍為 getToken failed, 其他呼叫為 closed', async() => {
+            for (let kind of ['execute', 'push']) {
+                let n = 0
+                let t = setup({
+                    opt: {
+                        getToken: () => {
+                            n += 1
+                            if (n === 1) {
+                                throw new Error('x')
+                            }
+                            return new Promise(() => {}) //其他呼叫: 等權杖中
+                        }
+                    }
+                })
+                t.wo.on('error', () => t.cs.close())
+                let a = track(kind === 'execute' ? t.cs.execute('f', 1) : t.cs.push(1))
+                let b = track(t.cs.execute('g', 1))
+                await rejects(a, 'getToken failed', kind)
+                await rejects(b, 'closed', kind)
+                assert.deepStrictEqual(evOf(t, 'error'), [['getToken failed']])
+                await rejects(track(t.cs.execute('h', 1)), 'closed', kind) //逐則請求之失敗不是會期之終止原因
+            }
+        })
+
         //§7.3(11) 第 14 列
         it('emit(name, ...args): 轉接層發事件, 監聽者收到全部參數; name 非字串或空字串者同步拋錯 invalid name', function() {
             let t = setup({ connect: false })

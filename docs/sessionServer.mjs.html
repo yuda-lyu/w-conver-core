@@ -58,13 +58,28 @@ import { createKit, okConn } from './_kit.mjs'
 import { snapKeys, isChunkBytes } from './_util.mjs'
 
 
+//copyBag, 一般物件(如查詢、標頭)之淺複本: 逐鍵複製自有可列舉之鍵(無原型者其複本亦無原型), 值為陣列者另複製一層; 非一般物件原樣回傳; 讀取拋錯者照拋
+function copyBag(v) {
+    if (!isPlainObj(v)) {
+        return v
+    }
+    let r = Object.getPrototypeOf(v) === null ? Object.create(null) : {}
+    for (let k of Object.keys(v)) {
+        let x = v[k]
+        //以定義屬性寫入: 鍵名__proto__(可由遠端之查詢字串決定)為一般鍵, 不改原型
+        Object.defineProperty(r, k, { value: Array.isArray(x) ? [...x] : x, enumerable: true, configurable: true, writable: true })
+    }
+    return r
+}
+
+
 /**
  * 建立伺服端會期層(與傳輸無關): 協定2之組裝、握手、派發、回覆、推送與違規處置; 傳輸之建立與拆除由轉接層負責
  *
  * 轉接層以readSessionOpt(rd, 'server')取得po, 建evem實例wo(監聽者以wo.on掛載: 'execute'、'clientPush'、'connChange'、'error'), 並對每條傳輸連線呼叫ss.attach(conn)
  *
  * conn(轉接層之傳輸物件)之成員:
- * - id(非空字串, 連線識別, 同時存在者不可重複)、address(字串, 選用)、query與headers(選用, 原樣交給verifyConn)、peerChunkBytes(選用, 對端告知之片長)
+ * - id(非空字串, 連線識別, 同時存在者不可重複)、address(字串, 選用)、query與headers(選用, 每次以淺複本交給verifyConn, 見checkConn)、peerChunkBytes(選用, 對端告知之片長; 已驗證模式之連線須由此給, 見attach)
  * - sendChunk(meta, bytes, ackCb): 送出一片; 回傳false表示無法送出(斷線), 回傳{ release() }者於該訊息之全部片段落定時呼叫release, 其他回傳值(undefined、true)表示已送出且無須釋放; 收到對端之ack時以ack物件呼叫ackCb
  * - sendControl(obj): 送出控制訊息, obj為{ t:'hello', v, chunkBytes, maxMessageBytes }(轉接層可附加傳輸鍵)或{ t:'partial expired', id }
  * - close(reason)、terminate(reason, 選用): 關閉連線; terminate用於已交給傳輸之位元組無從收回時(ack逾時), 未提供則以close代之; reason恆為ERR_CODES之一
@@ -157,10 +172,12 @@ function createServerSession(o) {
     /**
      * 於傳輸握手階段檢查連線是否放行(verifyConn之唯一出口): 嚴格回傳true才放行, 拋錯、reject、非true、輸入非一般物件、verifyConn給了而非函數(建構時已發error)或檢查期間已停止一律不通過
      *
+     * 交給verifyConn之物件為凍結之快照, 其query與headers為每次呼叫各自之淺複本(逐鍵複製, 值為陣列者亦複製): verifyConn內改動其鍵值不影響其後各次驗證所見者, 亦不影響轉接層之物件; 非一般物件者照原樣交出; 讀取其內容拋錯者視為不通過
+     *
      * @memberof WConvercr
      * @function checkConn
      * @param {Object} inp 輸入{ apiType, authorization, query, headers, address }(authorization非字串者視為空字串)
-     * @returns {Promise} 回傳Promise, 恆resolve布林值(true為放行); 未給verifyConn時, 輸入為一般物件且未停止者為true
+     * @returns {Promise} 回傳Promise, 恆resolve布林值(true為放行); 未給verifyConn時, 輸入為一般物件且未停止者為true(不讀其任何欄位)
      */
     async function checkConn(inp) {
         let s
@@ -171,14 +188,15 @@ function createServerSession(o) {
             if (!isPlainObj(inp)) {
                 return false
             }
+            if (po.verifyConn === null) {
+                return true //無驗證函數: 不讀輸入之任何欄位
+            }
             let authorization = inp.authorization
-            s = Object.freeze({ apiType: inp.apiType, authorization: typeof authorization === 'string' ? authorization : '', query: inp.query, headers: inp.headers, address: inp.address })
+            let { apiType, query, headers, address } = inp
+            s = Object.freeze({ apiType, authorization: typeof authorization === 'string' ? authorization : '', query: copyBag(query), headers: copyBag(headers), address })
         }
         catch (err) {
             return false
-        }
-        if (po.verifyConn === null) {
-            return true
         }
         try {
             let r = await po.verifyConn(s)
@@ -193,14 +211,19 @@ function createServerSession(o) {
         }
     }
 
-    //announce, 以connChange公告現有連線; 清單內之連線皆記為已公告(含正在送hello而由他連線之變動先行列入者), 使其後之結束必再公告一次
+    //announce, 以connChange公告現有連線: 清單只含伺服端hello已送出者, 正在送hello之連線(由他連線之變動而公告時)不列入, 待其自己之公告補上
+    //公告時已就緒之連線(含正在送hello者)皆記為announced, 使其後之結束必再公告一次
     function announce() {
+        let ids = []
         for (let st of states.values()) {
             if (st.ready) {
-                st.listed = true
+                st.announced = true
+            }
+            if (st.greeted) {
+                ids.push(st.id)
             }
         }
-        emitSafe('connChange', connIds())
+        emitSafe('connChange', ids)
     }
 
     //teardown, 連線狀態清空(冪等): 組裝槽清空、外送以disconnected落定、inflight標記取消並清空
@@ -228,7 +251,7 @@ function createServerSession(o) {
             rec.done = true //已通報: 處理器其後才落定者由reply直接略過, 每個請求至多一次reply-dropped
         }
         st.inflight.clear()
-        if (!stopping &amp;&amp; st.listed) {
+        if (!stopping &amp;&amp; st.announced) {
             announce()
         }
     }
@@ -582,7 +605,7 @@ function createServerSession(o) {
     }
 
     //becomeReady, 握手通過: 送伺服端hello並發connChange; hello送出時同步失敗(對端不會收到)或其間同步結束者不公告
-    //ready於送hello之前即設(對端可於其間同步送來資料片); listed於公告時才設(見announce), 未公告過之連線結束時不發connChange
+    //ready於送hello之前即設(對端可於其間同步送來資料片), greeted於送出之後才設(列入公告之條件); announced於公告時才設(見announce), 其前結束者不發connChange
     function becomeReady(st) {
         kit.clearT(st.helloTimer)
         st.helloTimer = null
@@ -591,6 +614,7 @@ function createServerSession(o) {
             dropConn(st, ERR.DISCONNECTED, true)
         }
         if (st.alive) {
+            st.greeted = true
             announce()
         }
     }
@@ -599,8 +623,9 @@ function createServerSession(o) {
      * 登錄一條傳輸連線, 回傳其處理器
      *
      * 未驗證模式(預設): 起hello計時(ackTimeoutMs), 收到合格之客戶端hello(onHello)後以checkConn({ apiType: 'connect', ... })驗證, 通過才送伺服端hello並發connChange; hello前收到資料片、hello逾時、版本不合者以對應之固定詞彙關閉連線
-     * 已驗證模式(opt.verified為true): 傳輸於連線建立前已完成驗證, 直接送hello並發connChange
+     * 已驗證模式(opt.verified為true): 傳輸於連線建立前已完成驗證, 直接送hello並發connChange; 其後之onHello為空操作, 不採用客戶端hello之chunkBytes: 對端之片長須由conn.peerChunkBytes給, 未給者取己方之chunkBytes, 對端之chunkBytes較小時送出之片會超過其上限而被拒收
      * connChange於送出伺服端hello之後發: hello送出時同步失敗, 或其間連線已結束、已停止者不發; 未以connChange公告過之連線結束時亦不發
+     * connChange之清單只含伺服端hello已送出之連線: 送出某連線之hello期間, 他連線之變動所發者不含該連線, 由該連線自己之公告列入; 該期間已因他連線之變動而發過者, 其送出失敗或結束時再發一次(清單不含該連線)
      * 停止中(stopSessions後)則conn.close('disconnected by server')並回傳空處理器
      *
      * @memberof WConvercr
@@ -653,7 +678,8 @@ function createServerSession(o) {
             replies: new Map(), //id -> 傳送中之回覆(供cancel停止)
             alive: true,
             ready: false, //已通過握手(可收送資料片)
-            listed: false, //已列入某次connChange之清單
+            greeted: false, //伺服端hello已送出(可列入connChange之清單)
+            announced: false, //就緒後已發過connChange(其結束時須再發一次)
             helloSeen: false,
             helloTimer: null,
         }
@@ -778,15 +804,18 @@ function createServerSession(o) {
             return Promise.resolve({ total: 0, ok: 0, failed: 0 })
         }
         let prog = kit.makeProgress(cbProgress)
-        let acked = new Array(total).fill(0)
         let all = e.bytes.length * total
-        let ps = sts.map((st, i) => pushOne(st, e, (p) => {
-            acked[i] = p
-            if (prog) {
-                let sum = acked.reduce((a, x) => a + x, 0)
-                prog('upload', Math.floor(sum / all * 100), sum)
-            }
-        }))
+        let sum = 0 //各連線已ack位元組之合計: 逐片累加增量, 不於每片重算全部連線
+        let ps = sts.map((st) => {
+            let acked = 0 //該連線已計入合計者
+            return pushOne(st, e, (p) => {
+                sum += p - acked
+                acked = p
+                if (prog) {
+                    prog('upload', Math.floor(sum / all * 100), sum)
+                }
+            })
+        })
         return Promise.allSettled(ps).then((rs) => {
             let ok = rs.filter((r) => r.status === 'fulfilled').length
             return { total, ok, failed: total - ok }
@@ -877,7 +906,7 @@ export {
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 17:05:39 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Tue Dec 29 2026 03:08:29 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

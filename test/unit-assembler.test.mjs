@@ -5,7 +5,7 @@ import obj2u8arr from 'wsemi/src/obj2u8arr.mjs'
 import * as WConvercr from '../src/WConvercr.mjs'
 import {
     PROTOCOL_VERSION, RE_ID, MIN_CHUNK_BYTES, ENVELOPE_TYPES, ERR_CODES, encodeEnvelope, decodeEnvelope, splitBytes, maxChunks, createAssembler, sendChunks, ACK_CODES, authSecrets, toU8,
-    readSessionOpt, createServerSession, createClientSession
+    SESSION_OPT_KEYS, readSessionOpt, createServerSession, createClientSession
 } from '../src/WConvercr.mjs'
 import createFakeTimer from './tools/fakeTimer.mjs'
 import { CFG, VECTORS, PROTO_NAMES, snapshotProto, judge } from './tools/chunkVectors.mjs'
@@ -577,8 +577,8 @@ describe('unit-assembler', function() {
             assert.deepStrictEqual(authSecrets(undefined), [])
         })
 
-        it('整組(import * as)之成員恰為上列具名匯出(17 個, 含ERR_CODES與會期層), 無 default', function() {
-            let named = { PROTOCOL_VERSION, RE_ID, MIN_CHUNK_BYTES, ENVELOPE_TYPES, ACK_CODES, ERR_CODES, authSecrets, toU8, encodeEnvelope, decodeEnvelope, splitBytes, maxChunks, createAssembler, sendChunks, readSessionOpt, createServerSession, createClientSession }
+        it('整組(import * as)之成員恰為上列具名匯出(18 個, 含ERR_CODES、SESSION_OPT_KEYS與會期層), 無 default', function() {
+            let named = { PROTOCOL_VERSION, RE_ID, MIN_CHUNK_BYTES, ENVELOPE_TYPES, ACK_CODES, ERR_CODES, SESSION_OPT_KEYS, authSecrets, toU8, encodeEnvelope, decodeEnvelope, splitBytes, maxChunks, createAssembler, sendChunks, readSessionOpt, createServerSession, createClientSession }
             assert.deepStrictEqual(Object.keys(WConvercr).sort(), Object.keys(named).sort())
             for (let k of Object.keys(named)) {
                 assert.strictEqual(WConvercr[k], named[k], k)

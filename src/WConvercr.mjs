@@ -5,7 +5,7 @@ import { toU8, encodeEnvelope, decodeEnvelope } from './envelope.mjs'
 import { splitBytes, maxChunks, sendChunks } from './chunks.mjs'
 import { createAssembler } from './assembler.mjs'
 import { authSecrets } from './authSecrets.mjs'
-import { readSessionOpt } from './readSessionOpt.mjs'
+import { SESSION_OPT_KEYS, readSessionOpt } from './readSessionOpt.mjs'
 import { createServerSession } from './sessionServer.mjs'
 import { createClientSession } from './sessionClient.mjs'
 
@@ -17,6 +17,7 @@ export {
     ENVELOPE_TYPES,
     ERR_CODES,
     ACK_CODES,
+    SESSION_OPT_KEYS,
     toU8,
     encodeEnvelope,
     decodeEnvelope,

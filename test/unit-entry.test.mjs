@@ -15,7 +15,7 @@ import createFakeTimer from './tools/fakeTimer.mjs'
 const SRC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src')
 
 const FUNCS = ['toU8', 'encodeEnvelope', 'decodeEnvelope', 'splitBytes', 'maxChunks', 'sendChunks', 'createAssembler', 'authSecrets', 'readSessionOpt', 'createServerSession', 'createClientSession']
-const VALUES = ['PROTOCOL_VERSION', 'RE_ID', 'MIN_CHUNK_BYTES', 'ENVELOPE_TYPES', 'ERR_CODES', 'ACK_CODES']
+const VALUES = ['PROTOCOL_VERSION', 'RE_ID', 'MIN_CHUNK_BYTES', 'ENVELOPE_TYPES', 'ERR_CODES', 'ACK_CODES', 'SESSION_OPT_KEYS']
 
 
 //stripComments, 去除區塊與行註解(src內無含雙斜線之字串)
@@ -30,9 +30,9 @@ function srcFiles() {
 
 describe('unit-entry', function() {
 
-    it('入口只有具名匯出, 集合恰為既定之17項(函數11項、值6項), 無預設匯出', () => {
+    it('入口只有具名匯出, 集合恰為既定之18項(函數11項、值7項), 無預設匯出', () => {
         assert.deepStrictEqual(Object.keys(W).sort(), [...FUNCS, ...VALUES].sort())
-        assert.strictEqual(Object.keys(W).length, 17)
+        assert.strictEqual(Object.keys(W).length, 18)
         assert.strictEqual('default' in W, false)
         for (let k of FUNCS) {
             assert.strictEqual(typeof W[k], 'function', k)

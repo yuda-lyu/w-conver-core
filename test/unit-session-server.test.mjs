@@ -1,5 +1,8 @@
 import assert from 'assert'
+import path from 'path'
 import { inspect } from 'util'
+import { spawnSync } from 'child_process'
+import { fileURLToPath } from 'url'
 import evem from 'wsemi/src/evem.mjs'
 import {
     PROTOCOL_VERSION, ERR_CODES, ACK_CODES, encodeEnvelope, decodeEnvelope, createServerSession
@@ -346,6 +349,162 @@ describe('unit-session-server', function() {
             assert.strictEqual(n, 0)
         }))
 
+        //§7.3(10) 第 1 列(R-CR-10: 交給verifyConn之query與headers為淺複本)
+        it('verifyConn內改動query與headers(改值、增鍵、刪鍵、改動陣列值)不影響其後各次驗證, 亦不影響轉接層之conn', guarded(async() => {
+            let seen = []
+            let s = mkSrv({
+                opt: {
+                    verifyConn: (x) => {
+                        seen.push([x.apiType, JSON.stringify(x.query), JSON.stringify(x.headers)])
+                        x.query.role = 'changed'
+                        x.query.tags.push('changed')
+                        x.headers.added = 'changed'
+                        delete x.headers.origin
+                        return true
+                    }
+                }
+            })
+            s.wo.on('execute', (func, input, pm) => pm.resolve(1))
+            let query = { role: 'user', tags: ['a', 'b'] }
+            let headers = { 'origin': 'http://a', 'x-n': '1' }
+            let { h } = att(s, { id: 'k1', query, headers })
+            h.onHello({ v: 2, chunkBytes: 16384, authorization: '' })
+            await idle()
+            feed(h.onChunk, reqEnv('r1'))
+            await idle()
+            feed(h.onChunk, pushEnv('p1'))
+            await idle()
+            let q = '{"role":"user","tags":["a","b"]}'
+            let hd = '{"origin":"http://a","x-n":"1"}'
+            assert.deepStrictEqual(seen, [['connect', q, hd], ['execute', q, hd], ['push', q, hd]])
+            assert.strictEqual(JSON.stringify(query), q)
+            assert.strictEqual(JSON.stringify(headers), hd)
+        }))
+
+        //§7.3(10) 第 1 列
+        it('query與headers之淺複本: 只複製一層(值為陣列者複製, 值為物件者同一參考); 無原型之物件其複本亦無原型; 鍵__proto__為一般鍵', guarded(async() => {
+            let seen = null
+            let s = mkSrv({
+                opt: {
+                    verifyConn: (x) => {
+                        seen = x
+                        return true
+                    }
+                }
+            })
+            let inner = { a: 1 }
+            let arr = ['a', inner]
+            let kp = '__proto__' //無原型之物件: 一般鍵(查詢字串之鍵由遠端決定)
+            let query = Object.assign(Object.create(null), { arr, inner })
+            query[kp] = 'p'
+            let headers = JSON.parse('{"h":1,"__proto__":{"polluted":true}}')
+            assert.strictEqual(await s.ss.checkConn({ apiType: 'connect', query, headers }), true)
+            assert.notStrictEqual(seen.query, query)
+            assert.strictEqual(Object.getPrototypeOf(seen.query), null)
+            assert.deepStrictEqual(Object.keys(seen.query), ['arr', 'inner', kp])
+            assert.strictEqual(seen.query[kp], 'p')
+            assert.notStrictEqual(seen.query.arr, arr)
+            assert.deepStrictEqual(seen.query.arr, arr)
+            assert.strictEqual(seen.query.arr[1], inner)
+            assert.strictEqual(seen.query.inner, inner)
+            assert.notStrictEqual(seen.headers, headers)
+            assert.strictEqual(Object.getPrototypeOf(seen.headers), Object.prototype)
+            assert.deepStrictEqual(Object.keys(seen.headers), ['h', kp])
+            assert.strictEqual(seen.headers.polluted, undefined)
+        }))
+
+        //§7.3(10) 第 1 列
+        it('query與headers非一般物件者(undefined、null、字串、陣列、Map、類別實例)照原樣交出', guarded(async() => {
+            class Bag {}
+            let seen = null
+            let s = mkSrv({
+                opt: {
+                    verifyConn: (x) => {
+                        seen = x
+                        return true
+                    }
+                }
+            })
+            for (let v of [undefined, null, 'a=1', ['a'], new Map([['a', 1]]), new Bag()]) {
+                assert.strictEqual(await s.ss.checkConn({ apiType: 'connect', query: v, headers: v }), true)
+                assert.strictEqual(seen.query, v)
+                assert.strictEqual(seen.headers, v)
+            }
+        }))
+
+        //§7.3(10) 第 1 列
+        it('query與headers之內容讀取拋錯: 回false且不呼叫verifyConn; 未給verifyConn者不讀其內容(放行同前)', guarded(async() => {
+            let n = 0
+            let s = mkSrv({
+                opt: {
+                    verifyConn: () => {
+                        n += 1
+                        return true
+                    }
+                }
+            })
+            let s0 = mkSrv()
+            let bad = {
+                get a() {
+                    throw new Error('getter')
+                }
+            }
+            let rp = Proxy.revocable([], {})
+            rp.revoke()
+            for (let v of [bad, { a: rp.proxy }]) {
+                for (let k of ['query', 'headers']) {
+                    assert.strictEqual(await s.ss.checkConn({ apiType: 'connect', [k]: v }), false, k)
+                    assert.strictEqual(await s0.ss.checkConn({ apiType: 'connect', [k]: v }), true, k)
+                }
+            }
+            assert.strictEqual(n, 0)
+            assert.deepStrictEqual(errs(s), [])
+        }))
+
+        //§7.3(10) 第 1 列
+        it('未給verifyConn者不讀輸入之任何欄位: 各欄為拋錯之取值器者亦resolve true; 非一般物件與已停止者仍為false', guarded(async() => {
+            let reads = []
+            let mk = (ks) => {
+                let r = {}
+                for (let k of ks) {
+                    Object.defineProperty(r, k, {
+                        enumerable: true,
+                        get() {
+                            reads.push(k)
+                            throw new Error('getter')
+                        }
+                    })
+                }
+                return r
+            }
+            let keys = ['authorization', 'apiType', 'query', 'headers', 'address']
+            let s = mkSrv()
+            for (let ks of [...keys.map((k) => [k]), keys]) {
+                assert.strictEqual(await s.ss.checkConn(mk(ks)), true, ks.join())
+            }
+            assert.deepStrictEqual(reads, [])
+            for (let bad of [null, undefined, [], 'x', 1, new Map()]) {
+                assert.strictEqual(await s.ss.checkConn(bad), false)
+            }
+            //對照: 給了verifyConn者會讀各欄, 讀取拋錯者視為不通過且不呼叫verifyConn
+            let n = 0
+            let s2 = mkSrv({
+                opt: {
+                    verifyConn: () => {
+                        n += 1
+                        return true
+                    }
+                }
+            })
+            for (let k of keys) {
+                assert.strictEqual(await s2.ss.checkConn(mk([k])), false, k)
+            }
+            assert.deepStrictEqual(reads, keys)
+            assert.strictEqual(n, 0)
+            s.ss.stopSessions()
+            assert.strictEqual(await s.ss.checkConn({}), false)
+        }))
+
     })
 
     describe('hello', function() {
@@ -406,6 +565,20 @@ describe('unit-session-server', function() {
             assert.strictEqual(c.controls.length, 1)
             assert.strictEqual(n, 0)
             assert.deepStrictEqual(changes(s), [['k1']])
+        }))
+
+        //§7.3(10) 第 3 列
+        it('已驗證模式之對端片長只取conn.peerChunkBytes: 客戶端hello之chunkBytes不採用; 未給peerChunkBytes者取己方之值', guarded(async() => {
+            for (let [peer, want] of [[undefined, 65536], [16384, 16384]]) {
+                let s = mkSrv({ opt: { chunkBytes: 65536 } })
+                let { c, h } = attV(s, { id: 'k1', peerChunkBytes: peer })
+                h.onHello(helloOf({ chunkBytes: 32768 }))
+                await idle()
+                let p = s.ss.pushTo('k1', 'x'.repeat(100000))
+                assert.strictEqual(c.sent[0].bytes.length, want)
+                ackAll(c)
+                await p
+            }
         }))
 
         //§7.3(10) 第 3 列
@@ -2274,6 +2447,63 @@ describe('unit-session-server', function() {
             assert.strictEqual(progs[progs.length - 1].p, per * 2)
             assert.strictEqual(progs[progs.length - 1].prog, 100)
         }))
+
+        //§7.3(10) 第 13 列
+        it('cbProgress之值逐片核對: 各連線之ack交錯、片長不同、其中一條中途失敗、一條逾外送上限而未送, 每次之p與prog皆為當下已ack位元組之合計', guarded(async() => {
+            let s = mkSrv({ opt: { chunkBytes: 32768, maxInflightPerConn: 1 } })
+            let cs = [
+                attV(s, { id: 'A' }).c, //片長32768: 3片
+                attV(s, { id: 'B', peerChunkBytes: 16384 }).c, //片長16384: 5片
+                attV(s, { id: 'C', peerChunkBytes: 20000 }).c, //片長20000: 4片, 中途失敗
+                attV(s, { id: 'D' }).c, //已達外送上限
+            ]
+            let busy = s.ss.pushTo('D', 'one')
+            let progs = []
+            let p = s.ss.pushAll('x'.repeat(70000), (e) => progs.push(e))
+            let total = cs[0].sent.reduce((sum, r) => sum + r.bytes.length, 0) //A之視窗容得下全部片
+            assert.strictEqual(cs[0].sent.length, 3)
+            assert.ok(total > 70000 && total < 81920)
+            let sum = 0
+            let want = []
+            let ack = (i, k, code) => {
+                let r = cs[i].sent[k]
+                if (code === undefined) {
+                    sum += r.bytes.length
+                    want.push({ prog: Math.floor(sum / (total * 4) * 100), p: sum, m: 'upload' })
+                }
+                r.ackCb(code === undefined ? { ok: true } : { ok: false, code })
+                assert.deepStrictEqual(progs, want)
+            }
+            ack(1, 0)
+            ack(0, 1)
+            ack(2, 0)
+            ack(1, 2)
+            ack(0, 0)
+            ack(1, 1)
+            ack(2, 1, 'server busy')
+            ack(0, 2)
+            ack(1, 3)
+            ack(1, 4)
+            assert.deepStrictEqual(await p, { total: 4, ok: 2, failed: 2 })
+            assert.strictEqual(sum, total * 2 + 20000)
+            ackAll(cs[3])
+            await busy
+        }))
+
+        //§7.3(10) 第 13 列
+        it('廣播之工作量與連線數成正比: 給cbProgress者連線數為4倍時, 全部程式區塊之執行次數不逾4倍加一成', function() {
+            this.timeout(60000)
+            let tool = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'pushAllCost.mjs')
+            let r = spawnSync(process.execPath, [tool, '25', '100'], { encoding: 'utf8', timeout: 30000, windowsHide: true })
+            assert.strictEqual(r.status, 0, r.stderr)
+            let [a, b] = JSON.parse(r.stdout)
+            assert.deepStrictEqual([a.conns, b.conns], [25, 100])
+            for (let x of [a, b]) {
+                assert.strictEqual(x.progress, x.conns * x.chunks) //確有逐片通知
+                assert.ok(x.count > x.progress) //確有量到
+            }
+            assert.ok(b.count <= a.count * 4 * 1.1, `${a.conns}條: ${a.count}次, ${b.conns}條: ${b.count}次`)
+        })
 
         //§7.3(10) 第 13 列
         it('每連線外送則數達maxInflightPerConn者(回覆與推送皆計)不再送出而計入failed, 其餘連線照送', guarded(async() => {
