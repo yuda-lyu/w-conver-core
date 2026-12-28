@@ -29,7 +29,7 @@
 <nav >
     
     
-    <h2><a href="index.html">Home</a></h2><h3>Global</h3><ul><li><a href="global.html#createKit">createKit</a></li><li><a href="global.html#isChunkBytes">isChunkBytes</a></li><li><a href="global.html#isPosInt">isPosInt</a></li><li><a href="global.html#isTimerMs">isTimerMs</a></li><li><a href="global.html#pickTimer">pickTimer</a></li><li><a href="global.html#prepareSend">prepareSend</a></li><li><a href="global.html#safeTrace">safeTrace</a></li><li><a href="global.html#snapKeys">snapKeys</a></li><li><a href="global.html#u8Len">u8Len</a></li></ul>
+    <h2><a href="index.html">Home</a></h2><h3>Global</h3><ul><li><a href="global.html#createKit">createKit</a></li><li><a href="global.html#isChunkBytes">isChunkBytes</a></li><li><a href="global.html#isPosInt">isPosInt</a></li><li><a href="global.html#isTimerMs">isTimerMs</a></li><li><a href="global.html#muteThen">muteThen</a></li><li><a href="global.html#pickTimer">pickTimer</a></li><li><a href="global.html#prepareSend">prepareSend</a></li><li><a href="global.html#safeTrace">safeTrace</a></li><li><a href="global.html#snapKeys">snapKeys</a></li><li><a href="global.html#u8Len">u8Len</a></li><li><a href="global.html#withAuthorization">withAuthorization</a></li></ul>
     
 </nav>
 
@@ -75,6 +75,7 @@ import { snapKeys, isChunkBytes } from './_util.mjs'
  * 握手期限: 核心於attach起算ackTimeoutMs, 逾時以terminate優先(無則close)結束連線並發error('protocol error'); 轉接層若自傳輸建立起另有握手期限(含升級前之階段), 應於其期限屆至時自行結束該傳輸並呼叫onClose()(核心之計時器隨之清除)
  *
  * 名額(每連線maxInflightPerConn): execute請求自收到起占用一個名額, 至其回覆之全部片段落定(獲ack、失敗、cancel停止或連線結束)才釋放, 即名額計入執行中與回覆外送中之請求(用戶端push無回覆, 至驗證通過即釋放: 先釋放名額, 再發clientPush並回ack); 對端不回ack時外送量、ack計時器與已編碼位元組之總量因而有界; 超額者ack'too many pending'(不計違規); 同id之請求於其執行中或回覆未落定時再來者ack'protocol error'並計違規(不覆寫傳送中之回覆); cancel只標記取消(遲到之回覆被丟棄)並停止傳送中之回覆, 不提早釋放仍在執行之處理之名額(名額計的是仍在執行之處理); 慢速連線上回覆尚未獲ack時之新請求會因占滿而得'too many pending'
+ * 送出之內容: 推送之資料於pushAll、pushTo呼叫當下即編碼; execute之回覆於pm.resolve、pm.reject呼叫當下即編碼(返回後改動原物件不影響送出之內容), pm.resolve給Promise者於其落定時編碼
  * 外送上限: 推送(pushAll、pushTo)於該連線之外送(含傳送中之回覆)達maxInflightPerConn時reject 'server busy'; 回覆不因外送上限被拒(其數量已受名額約束); 外送之控制物件先登記(st.sends)再送第一片, 故於第一片送出之同步流程內(conn.sendChunk、trace回呼)重入pushTo、pushAll者所見之外送數已含該筆外送
  *
  * 全部計時器(組裝逾時、ack逾時、hello逾時)經o.timer(未給用全域計時器), 其觸發皆可由trace觀察; 連線關閉、落定或stopSessions後不殘留計時器
@@ -192,6 +193,16 @@ function createServerSession(o) {
         }
     }
 
+    //announce, 以connChange公告現有連線; 清單內之連線皆記為已公告(含正在送hello而由他連線之變動先行列入者), 使其後之結束必再公告一次
+    function announce() {
+        for (let st of states.values()) {
+            if (st.ready) {
+                st.listed = true
+            }
+        }
+        emitSafe('connChange', connIds())
+    }
+
     //teardown, 連線狀態清空(冪等): 組裝槽清空、外送以disconnected落定、inflight標記取消並清空
     function teardown(st) {
         if (!st.alive) {
@@ -217,32 +228,37 @@ function createServerSession(o) {
             rec.done = true //已通報: 處理器其後才落定者由reply直接略過, 每個請求至多一次reply-dropped
         }
         st.inflight.clear()
-        if (!stopping &amp;&amp; st.ready) {
-            emitSafe('connChange', connIds())
+        if (!stopping &amp;&amp; st.listed) {
+            announce()
         }
     }
 
-    //dropConn, 本端結束該連線: 先清狀態再通知傳輸(其後轉接層之onClose為空操作)
+    //dropConn, 本端結束該連線: 先清狀態再通知傳輸(其後轉接層之onClose為空操作); 已結束者(呼叫前之error、ack、trace內同步結束)不再通知傳輸
     function dropConn(st, reason, hard) {
+        if (!st.alive) {
+            return
+        }
         teardown(st)
         closeConn(st.conn, reason, hard)
     }
 
-    //guard, 內部處理之非預期例外不外洩至轉接層: 記診斷並結束該連線
+    //guard, 內部處理之非預期例外不外洩至轉接層: 記診斷並結束該連線(例外可發生於teardown途中, 故不論是否已標記結束皆通知傳輸)
     function guard(st, fn) {
         try {
             fn()
         }
         catch (err) {
             kit.callD(diag, 'internal error', undefined, () => err, 'error')
-            dropConn(st, ERR.PROTOCOL_ERROR)
+            teardown(st)
+            closeConn(st.conn, ERR.PROTOCOL_ERROR)
         }
     }
 
     //sendOf, 對一個連線送出一則訊息之全部片段; 片長取己方與對端之較小者; ack逾時者中斷該連線
     //控制物件先登記(st.sends, 及呼叫端之reg)再送第一片: 送第一片時(conn.sendChunk、trace)同步重入者(再推送、cancel、結束連線)所見之登記簿已含該外送,
-    //故不超過外送上限、cancel停得到該外送、teardown取消得到(不必於送出後補查連線是否仍有效)
-    function sendOf(st, id, bytes, onAck, reg) {
+    //故不超過外送上限、cancel停得到該外送、teardown取消得到(不必於送出後補查連線是否仍有效); 落定當下即移除, 登記簿只含未落定者
+    //rec(選用)為該外送所回覆之請求(inflight之占位物件), 未給者為推送
+    function sendOf(st, id, bytes, onAck, rec) {
         return kit.startSend({
             conn: st.conn,
             alive: () => st.alive,
@@ -250,24 +266,34 @@ function createServerSession(o) {
             bytes,
             chunkBytes: Math.min(po.chunkBytes, st.peer),
             onAck,
-            onTimeout: () => {
-                if (st.alive) {
-                    dropConn(st, ERR.TIMEOUT, true)
-                }
-            },
+            onTimeout: () => dropConn(st, ERR.TIMEOUT, true),
             register: (h) => {
                 if (!st.alive) {
                     h.cancel(ERR.DISCONNECTED) //連線已結束(teardown已清空登記簿, 登記無意義): 以disconnected落定, 不送出
                     return
                 }
                 st.sends.add(h)
-                let del = () => st.sends.delete(h)
-                h.promise.then(del, del)
-                if (reg) {
-                    reg(h)
+                if (rec) {
+                    //名額交棒: 請求之名額(inflight)交給外送中之回覆(replies), 至回覆之全部片段落定才釋放(admit以兩者之和計上限、兩者皆擋同id);
+                    //先登錄回覆再釋放請求, 且皆在送第一片之前: 送出時(conn.sendChunk、trace)同步重入不見名額空出, 同步交付之cancel停得到該回覆
+                    st.replies.set(id, h)
+                    release(st, id, rec)
+                }
+            },
+            unregister: (h) => {
+                st.sends.delete(h)
+                if (st.replies.get(id) === h) {
+                    st.replies.delete(id)
                 }
             },
         })
+    }
+
+    //release, 釋放請求之占位(同id已為他筆者不動)
+    function release(st, id, rec) {
+        if (st.inflight.get(id) === rec) {
+            st.inflight.delete(id)
+        }
     }
 
     //toRejectValue, pm.reject之值: 經maskDiagErr(以該請求之authorization為秘密), 不可序列化者為'handler error'
@@ -286,21 +312,8 @@ function createServerSession(o) {
         return m
     }
 
-    //reply, 回覆execute結果(回覆封套一律新建)
-    function reply(st, id, rec, res) {
-        if (rec.done) {
-            return
-        }
-        rec.done = true
-        if (rec.cancelled || !st.alive) {
-            if (st.inflight.get(id) === rec) {
-                st.inflight.delete(id)
-            }
-            if (trace) {
-                trace('reply-dropped', { id })
-            }
-            return
-        }
+    //encodeRes, 編碼execute之回覆(回覆封套一律新建); 不可序列化、過大者改為對應之固定詞彙; 回傳{ bytes, bad }, bad代表使用端之輸出不可序列化(須發error)
+    function encodeRes(id, res) {
         let env = { t: 'res', id, state: res.state }
         if (res.state === 'success') {
             env.output = res.output
@@ -309,61 +322,88 @@ function createServerSession(o) {
             env.msg = res.msg
         }
         let enc = encodeEnvelope(env)
+        let bad = !enc.ok &amp;&amp; res.state === 'success'
         if (!enc.ok) {
-            if (res.state === 'success') {
-                emitError(ERR.INVALID_OUTPUT)
-                enc = encodeEnvelope({ t: 'res', id, state: 'error', msg: ERR.INVALID_OUTPUT })
-            }
-            else {
-                enc = encodeEnvelope({ t: 'res', id, state: 'error', msg: ERR.HANDLER_ERROR })
-            }
+            enc = encodeEnvelope({ t: 'res', id, state: 'error', msg: bad ? ERR.INVALID_OUTPUT : ERR.HANDLER_ERROR })
         }
         if (enc.bytes.length > po.maxMessageBytes) {
             enc = encodeEnvelope({ t: 'res', id, state: 'error', msg: ERR.MESSAGE_TOO_LARGE })
         }
-        //名額交棒: 請求之名額(inflight)交給外送中之回覆(replies), 至回覆之全部片段落定才釋放(admit以兩者之和計上限、兩者皆擋同id);
-        //先登錄回覆再釋放請求, 且皆在送第一片之前(sendOf之reg): 送出時(conn.sendChunk、trace)同步重入不見名額空出, 同步交付之cancel停得到該回覆
-        sendOf(st, id, enc.bytes, null, (h) => {
-            st.replies.set(id, h)
-            if (st.inflight.get(id) === rec) {
-                st.inflight.delete(id)
+        return { bytes: enc.bytes, bad }
+    }
+
+    //gone, 該請求已不必回覆(已取消、連線已結束)
+    function gone(st, rec) {
+        return rec.cancelled || !st.alive
+    }
+
+    //reply, 送回execute之回覆(getEnc取得encodeRes之結果, 不必回覆者不呼叫)
+    function reply(st, id, rec, getEnc) {
+        let enc = gone(st, rec) ? null : getEnc()
+        if (enc !== null &amp;&amp; enc.bad) {
+            emitError(ERR.INVALID_OUTPUT)
+        }
+        if (rec.done) {
+            return //連線結束時已由teardown通報
+        }
+        rec.done = true
+        if (gone(st, rec)) { //編碼(使用端之取值器與toJSON)與error監聽者內可同步取消或結束連線: 以現行狀態為準
+            release(st, id, rec)
+            if (trace) {
+                trace('reply-dropped', { id })
             }
-            let done = () => {
-                if (st.replies.get(id) === h) {
-                    st.replies.delete(id)
-                }
-            }
-            h.promise.then(done, done)
-        })
+            return
+        }
+        sendOf(st, id, enc.bytes, null, rec)
+    }
+
+    //isThen, 是否為thenable(讀取then拋錯者亦算: 交由Promise自身以該錯誤拒絕)
+    function isThen(v) {
+        try {
+            return v !== null &amp;&amp; (typeof v === 'object' || typeof v === 'function') &amp;&amp; typeof v.then === 'function'
+        }
+        catch (err) {
+            return true
+        }
     }
 
     //dispatchExecute, 逐一呼叫當下之監聽者、各自隔離; pm以第一次落定為準
+    //值於pm.resolve、pm.reject呼叫當下即編碼(返回後改動原物件不影響送出之內容); pm.resolve給Promise者於其落定後編碼
     function dispatchExecute(st, env, rec) {
         let id = env.id
         let n = wo.listenerCount('execute')
+        let resOk = (output) => encodeRes(id, { state: 'success', output })
+        let resErr = (msg) => encodeRes(id, { state: 'error', msg })
         if (n === 0) {
-            reply(st, id, rec, { state: 'error', msg: ERR.NO_HANDLER })
+            reply(st, id, rec, () => resErr(ERR.NO_HANDLER))
             return
         }
         let pm = genPm()
         let rs = pm.resolve
         let rj = pm.reject
         let settled = false
+        let enc = null //呼叫當下所得之編碼
         pm.resolve = (v) => {
             if (!settled) {
                 settled = true
+                if (!gone(st, rec) &amp;&amp; !isThen(v)) {
+                    enc = resOk(v)
+                }
                 rs(v)
             }
         }
         pm.reject = (v) => {
             if (!settled) {
                 settled = true
+                if (!gone(st, rec)) {
+                    enc = resErr(toRejectValue(v, env.authorization))
+                }
                 rj(v)
             }
         }
         pm.then(
-            (output) => reply(st, id, rec, { state: 'success', output }),
-            (v) => reply(st, id, rec, { state: 'error', msg: toRejectValue(v, env.authorization) })
+            (output) => reply(st, id, rec, () => enc || resOk(output)),
+            (v) => reply(st, id, rec, () => enc || resErr(toRejectValue(v, env.authorization)))
         )
         let ctx = Object.freeze({ clientId: st.id, address: st.address })
         let failed = 0
@@ -377,7 +417,7 @@ function createServerSession(o) {
                 //全部監聽者皆失敗(同步拋錯或回傳之Promise被reject)而pm未落定 → handler error
                 if (failed >= n &amp;&amp; !settled) {
                     settled = true
-                    reply(st, id, rec, { state: 'error', msg: ERR.HANDLER_ERROR })
+                    reply(st, id, rec, () => resErr(ERR.HANDLER_ERROR))
                 }
             },
         })
@@ -510,8 +550,10 @@ function createServerSession(o) {
         if (!st.ready) {
             //hello前收到資料片
             ackSafe({ ok: false, code: ERR.PROTOCOL_ERROR })
-            emitError(ERR.PROTOCOL_ERROR)
-            dropConn(st, ERR.PROTOCOL_ERROR)
+            if (st.alive) { //ack內同步結束連線者不另通報
+                emitError(ERR.PROTOCOL_ERROR)
+                dropConn(st, ERR.PROTOCOL_ERROR)
+            }
             return
         }
         //meta(遠端輸入)只取一次快照, 組裝器與其後之關聯比對用同一份(取值器每次回不同值者不致使兩處各見一值)
@@ -539,17 +581,18 @@ function createServerSession(o) {
         handleEnvelope(st, env, ackSafe)
     }
 
-    //becomeReady, 握手通過: 送伺服端hello並發connChange; hello送出時同步失敗者(對端不會收到)不公告, 結束該連線
+    //becomeReady, 握手通過: 送伺服端hello並發connChange; hello送出時同步失敗(對端不會收到)或其間同步結束者不公告
+    //ready於送hello之前即設(對端可於其間同步送來資料片); listed於公告時才設(見announce), 未公告過之連線結束時不發connChange
     function becomeReady(st) {
         kit.clearT(st.helloTimer)
         st.helloTimer = null
         st.ready = true
         if (!sendControl(st.conn, { t: 'hello', ...hello() })) {
-            st.ready = false
             dropConn(st, ERR.DISCONNECTED, true)
-            return
         }
-        emitSafe('connChange', connIds())
+        if (st.alive) {
+            announce()
+        }
     }
 
     /**
@@ -557,6 +600,7 @@ function createServerSession(o) {
      *
      * 未驗證模式(預設): 起hello計時(ackTimeoutMs), 收到合格之客戶端hello(onHello)後以checkConn({ apiType: 'connect', ... })驗證, 通過才送伺服端hello並發connChange; hello前收到資料片、hello逾時、版本不合者以對應之固定詞彙關閉連線
      * 已驗證模式(opt.verified為true): 傳輸於連線建立前已完成驗證, 直接送hello並發connChange
+     * connChange於送出伺服端hello之後發: hello送出時同步失敗, 或其間連線已結束、已停止者不發; 未以connChange公告過之連線結束時亦不發
      * 停止中(stopSessions後)則conn.close('disconnected by server')並回傳空處理器
      *
      * @memberof WConvercr
@@ -564,7 +608,7 @@ function createServerSession(o) {
      * @param {Object} conn 輸入傳輸連線物件(成員見createServerSession)
      * @param {Object} [opt] 輸入設定物件
      * @param {Boolean} [opt.verified=false] 輸入傳輸是否已完成連線驗證
-     * @returns {Object} 回傳{ onHello(h), onChunk(meta, bytes, ack), onViolation(), onClose() }(onViolation計一次協定違規, 累計3次以'protocol error'結束連線); conn不合時同步拋錯invalid conn: ...; opt給了而非一般物件、或opt.verified給了而非布林時同步拋錯invalid opt: ...
+     * @returns {Object} 回傳{ onHello(h), onChunk(meta, bytes, ack), onViolation(), onClose() }(onViolation計一次協定違規, 累計3次以'protocol error'結束連線); conn不合時同步拋錯invalid conn: ...; opt給了而非一般物件、或opt.verified給了而非布林(含讀取拋錯)時同步拋錯invalid opt: ...
      */
     function attach(conn, opt) {
         let noop = { onHello: () => {}, onChunk: () => {}, onViolation: () => {}, onClose: () => {} }
@@ -580,8 +624,9 @@ function createServerSession(o) {
             if (!isPlainObj(opt)) {
                 throw new Error('invalid opt: must be a plain object')
             }
-            let v = snapKeys(opt, ['verified']).verified
-            if (v !== undefined &amp;&amp; typeof v !== 'boolean') {
+            let bad = []
+            let v = snapKeys(opt, ['verified'], bad).verified
+            if (bad.length > 0 || (v !== undefined &amp;&amp; typeof v !== 'boolean')) {
                 throw new Error('invalid opt.verified: must be a boolean')
             }
             verified = v === true
@@ -607,7 +652,8 @@ function createServerSession(o) {
             sends: new Set(),
             replies: new Map(), //id -> 傳送中之回覆(供cancel停止)
             alive: true,
-            ready: false,
+            ready: false, //已通過握手(可收送資料片)
+            listed: false, //已列入某次connChange之清單
             helloSeen: false,
             helloTimer: null,
         }
@@ -631,8 +677,10 @@ function createServerSession(o) {
                 if (trace) {
                     trace('hello-timeout', {})
                 }
-                emitError(ERR.PROTOCOL_ERROR)
-                dropConn(st, ERR.PROTOCOL_ERROR, true) //握手逾時: 已交給傳輸之位元組無從收回, 優先terminate(轉接層可映射為異常中斷, 使對端重連)
+                if (st.alive) { //trace內同步結束連線者不另通報
+                    emitError(ERR.PROTOCOL_ERROR)
+                    dropConn(st, ERR.PROTOCOL_ERROR, true) //握手逾時: 已交給傳輸之位元組無從收回, 優先terminate(轉接層可映射為異常中斷, 使對端重連)
+                }
             })
         }
 
@@ -642,8 +690,9 @@ function createServerSession(o) {
                     return
                 }
                 st.helloSeen = true
-                let s = isPlainObj(h) ? snapKeys(h, ['v', 'authorization', 'chunkBytes']) : null
-                if (s === null || s.v !== PROTOCOL_VERSION || (s.chunkBytes !== undefined &amp;&amp; !isChunkBytes(s.chunkBytes))) {
+                let bad = [] //讀取拋錯之鍵: 視為畸形(只看值會與未給之選用鍵混同)
+                let s = isPlainObj(h) ? snapKeys(h, ['v', 'authorization', 'chunkBytes'], bad) : null
+                if (s === null || bad.length > 0 || s.v !== PROTOCOL_VERSION || (s.chunkBytes !== undefined &amp;&amp; !isChunkBytes(s.chunkBytes))) {
                     emitError(ERR.PROTOCOL_VERSION_MISMATCH)
                     dropConn(st, ERR.PROTOCOL_VERSION_MISMATCH)
                     return
@@ -828,7 +877,7 @@ export {
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 06:57:36 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 17:05:39 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

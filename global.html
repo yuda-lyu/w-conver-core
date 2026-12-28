@@ -29,7 +29,7 @@
 <nav >
     
     
-    <h2><a href="index.html">Home</a></h2><h3>Global</h3><ul><li><a href="global.html#createKit">createKit</a></li><li><a href="global.html#isChunkBytes">isChunkBytes</a></li><li><a href="global.html#isPosInt">isPosInt</a></li><li><a href="global.html#isTimerMs">isTimerMs</a></li><li><a href="global.html#pickTimer">pickTimer</a></li><li><a href="global.html#prepareSend">prepareSend</a></li><li><a href="global.html#safeTrace">safeTrace</a></li><li><a href="global.html#snapKeys">snapKeys</a></li><li><a href="global.html#u8Len">u8Len</a></li></ul>
+    <h2><a href="index.html">Home</a></h2><h3>Global</h3><ul><li><a href="global.html#createKit">createKit</a></li><li><a href="global.html#isChunkBytes">isChunkBytes</a></li><li><a href="global.html#isPosInt">isPosInt</a></li><li><a href="global.html#isTimerMs">isTimerMs</a></li><li><a href="global.html#muteThen">muteThen</a></li><li><a href="global.html#pickTimer">pickTimer</a></li><li><a href="global.html#prepareSend">prepareSend</a></li><li><a href="global.html#safeTrace">safeTrace</a></li><li><a href="global.html#snapKeys">snapKeys</a></li><li><a href="global.html#u8Len">u8Len</a></li><li><a href="global.html#withAuthorization">withAuthorization</a></li></ul>
     
 </nav>
 
@@ -786,6 +786,164 @@
 
     
 
+    <h4 class="name" id="muteThen"><span class="type-signature"></span>muteThen<span class="signature">(v)</span><span class="type-signature"> &rarr; {undefined}</span></h4>
+
+    
+
+
+
+
+<dl class="details">
+    
+    <dt class="tag-description">Description:</dt>
+    <dd class="tag-description"><ul class="dummy"><li><p>隔離外部函數回傳之Promise(或thenable)之拒絕, 不成為未處理之rejection; 讀取或呼叫then時拋錯者亦隔離</p></li></ul></dd>
+    
+
+    
+    <dt class="tag-source">Source:</dt>
+    <dd class="tag-source"><ul class="dummy"><li>
+        <a href="-_util.mjs.html">_util.mjs</a>, <a href="-_util.mjs.html#line102">line 102</a>
+    </li></ul></dd>
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+</dl>
+
+
+
+
+
+
+
+
+
+
+
+
+
+    <h5 class="h5-parameters">Parameters:</h5>
+    
+
+<table class="params">
+    <thead>
+    <tr>
+        
+        <th>Name</th>
+        
+
+        <th>Type</th>
+
+        
+
+        
+
+        <th class="last">Description</th>
+    </tr>
+    </thead>
+
+    <tbody>
+    
+
+        <tr>
+            
+                <td class="name"><code>v</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">*</span>
+
+
+
+            
+            </td>
+
+            
+
+            
+
+            <td class="description last"><p>輸入外部函數之回傳值</p></td>
+        </tr>
+
+    
+    </tbody>
+</table>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<h5 class="h5-returns">Returns:</h5>
+
+        
+<div class="param-desc">
+    <p>無回傳值</p>
+</div>
+
+
+
+<dl class="param-type">
+    <dt>
+        Type
+    </dt>
+    <dd>
+        
+<span class="param-type">undefined</span>
+
+
+
+    </dd>
+</dl>
+
+    
+
+
+
+        
+            
+
+    
+
     <h4 class="name" id="pickTimer"><span class="type-signature"></span>pickTimer<span class="signature">(t)</span><span class="type-signature"> &rarr; {Object}</span></h4>
 
     
@@ -944,7 +1102,7 @@
 
     
 
-    <h4 class="name" id="prepareSend"><span class="type-signature"></span>prepareSend<span class="signature">(opt)</span><span class="type-signature"> &rarr; {Object}</span></h4>
+    <h4 class="name" id="prepareSend"><span class="type-signature"></span>prepareSend<span class="signature">(opt, onSettled<span class="signature-attributes">opt</span>)</span><span class="type-signature"> &rarr; {Object}</span></h4>
 
     
 
@@ -961,7 +1119,7 @@
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="chunks.mjs.html">chunks.mjs</a>, <a href="chunks.mjs.html#line89">line 89</a>
+        <a href="chunks.mjs.html">chunks.mjs</a>, <a href="chunks.mjs.html#line90">line 90</a>
     </li></ul></dd>
     
 
@@ -1021,6 +1179,8 @@
         <th>Type</th>
 
         
+        <th>Attributes</th>
+        
 
         
 
@@ -1047,10 +1207,52 @@
             </td>
 
             
+                <td class="attributes">
+                
+
+                
+
+                
+                </td>
+            
 
             
 
             <td class="description last"><p>輸入設定物件(同sendChunks)</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>onSettled</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">function</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+
+            <td class="description last"><p>輸入落定時同步呼叫之函數(供會期層於落定當下自登記簿移除; promise之處理器晚一個微任務, 其間登記簿會多計已落定者)</p></td>
         </tr>
 
     
@@ -1119,7 +1321,7 @@
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="-_util.mjs.html">_util.mjs</a>, <a href="-_util.mjs.html#line117">line 117</a>
+        <a href="-_util.mjs.html">_util.mjs</a>, <a href="-_util.mjs.html#line139">line 139</a>
     </li></ul></dd>
     
 
@@ -1264,7 +1466,7 @@
 
     
 
-    <h4 class="name" id="snapKeys"><span class="type-signature"></span>snapKeys<span class="signature">(obj, keys)</span><span class="type-signature"> &rarr; {Object}</span></h4>
+    <h4 class="name" id="snapKeys"><span class="type-signature"></span>snapKeys<span class="signature">(obj, keys, bad<span class="signature-attributes">opt</span>)</span><span class="type-signature"> &rarr; {Object}</span></h4>
 
     
 
@@ -1274,13 +1476,14 @@
 <dl class="details">
     
     <dt class="tag-description">Description:</dt>
-    <dd class="tag-description"><ul class="dummy"><li><p>取物件之多個鍵的快照(每鍵只讀一次, 讀取拋錯之鍵為undefined)</p></li></ul></dd>
+    <dd class="tag-description"><ul class="dummy"><li><p>取物件之多個鍵的快照(每鍵只讀一次, 讀取拋錯之鍵為undefined)</p>
+<p>選用而須嚴格檢查之鍵(給了而無效即拒收者)須給bad: 讀取拋錯屬給了而無效, 只看值會與未給混同</p></li></ul></dd>
     
 
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="-_util.mjs.html">_util.mjs</a>, <a href="-_util.mjs.html#line76">line 76</a>
+        <a href="-_util.mjs.html">_util.mjs</a>, <a href="-_util.mjs.html#line79">line 79</a>
     </li></ul></dd>
     
 
@@ -1340,6 +1543,8 @@
         <th>Type</th>
 
         
+        <th>Attributes</th>
+        
 
         
 
@@ -1366,6 +1571,14 @@
             </td>
 
             
+                <td class="attributes">
+                
+
+                
+
+                
+                </td>
+            
 
             
 
@@ -1390,10 +1603,52 @@
             </td>
 
             
+                <td class="attributes">
+                
+
+                
+
+                
+                </td>
+            
 
             
 
             <td class="description last"><p>輸入鍵名陣列</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>bad</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Array</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+
+            <td class="description last"><p>輸入陣列, 讀取拋錯之鍵名依序加入其中</p></td>
         </tr>
 
     
@@ -1462,7 +1717,7 @@
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="-_util.mjs.html">_util.mjs</a>, <a href="-_util.mjs.html#line100">line 100</a>
+        <a href="-_util.mjs.html">_util.mjs</a>, <a href="-_util.mjs.html#line122">line 122</a>
     </li></ul></dd>
     
 
@@ -1600,6 +1855,189 @@
 
 
         
+            
+
+    
+
+    <h4 class="name" id="withAuthorization"><span class="type-signature"></span>withAuthorization<span class="signature">(bytes, authorization)</span><span class="type-signature"> &rarr; {Object}</span></h4>
+
+    
+
+
+
+
+<dl class="details">
+    
+    <dt class="tag-description">Description:</dt>
+    <dd class="tag-description"><ul class="dummy"><li><p>換掉已編碼封套之authorization(內部使用, 不匯出於入口): 供「資料於呼叫當下編碼, 權杖於送出前才取得」者, 結果與以該authorization直接編碼者逐位元組相同</p>
+<p>authorization須為原封套之最末鍵(鍵序不變)</p></li></ul></dd>
+    
+
+    
+    <dt class="tag-source">Source:</dt>
+    <dd class="tag-source"><ul class="dummy"><li>
+        <a href="envelope.mjs.html">envelope.mjs</a>, <a href="envelope.mjs.html#line122">line 122</a>
+    </li></ul></dd>
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+</dl>
+
+
+
+
+
+
+
+
+
+
+
+
+
+    <h5 class="h5-parameters">Parameters:</h5>
+    
+
+<table class="params">
+    <thead>
+    <tr>
+        
+        <th>Name</th>
+        
+
+        <th>Type</th>
+
+        
+
+        
+
+        <th class="last">Description</th>
+    </tr>
+    </thead>
+
+    <tbody>
+    
+
+        <tr>
+            
+                <td class="name"><code>bytes</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Uint8Array</span>
+
+
+
+            
+            </td>
+
+            
+
+            
+
+            <td class="description last"><p>輸入encodeEnvelope所得之位元組</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>authorization</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">String</span>
+
+
+
+            
+            </td>
+
+            
+
+            
+
+            <td class="description last"><p>輸入authorization字串</p></td>
+        </tr>
+
+    
+    </tbody>
+</table>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<h5 class="h5-returns">Returns:</h5>
+
+        
+<div class="param-desc">
+    <p>回傳{ ok: true, bytes }, bytes無法解回封套者為{ ok: false }</p>
+</div>
+
+
+
+<dl class="param-type">
+    <dt>
+        Type
+    </dt>
+    <dd>
+        
+<span class="param-type">Object</span>
+
+
+
+    </dd>
+</dl>
+
+    
+
+
+
+        
     
 
     
@@ -1619,7 +2057,7 @@
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 06:57:36 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 17:05:39 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
