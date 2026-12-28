@@ -69,11 +69,14 @@ function pickTimer(t) {
 /**
  * 取物件之多個鍵的快照(每鍵只讀一次, 讀取拋錯之鍵為undefined)
  *
+ * 選用而須嚴格檢查之鍵(給了而無效即拒收者)須給bad: 讀取拋錯屬給了而無效, 只看值會與未給混同
+ *
  * @param {Object} obj 輸入物件
  * @param {Array} keys 輸入鍵名陣列
+ * @param {Array} [bad] 輸入陣列, 讀取拋錯之鍵名依序加入其中
  * @returns {Object} 回傳快照物件
  */
-function snapKeys(obj, keys) {
+function snapKeys(obj, keys, bad) {
     let r = {}
     for (let k of keys) {
         try {
@@ -81,9 +84,28 @@ function snapKeys(obj, keys) {
         }
         catch (err) {
             r[k] = undefined
+            if (bad) {
+                bad.push(k)
+            }
         }
     }
     return r
+}
+
+
+/**
+ * 隔離外部函數回傳之Promise(或thenable)之拒絕, 不成為未處理之rejection; 讀取或呼叫then時拋錯者亦隔離
+ *
+ * @param {*} v 輸入外部函數之回傳值
+ * @returns {undefined} 無回傳值
+ */
+function muteThen(v) {
+    try {
+        if (v && typeof v.then === 'function') {
+            v.then(null, () => {})
+        }
+    }
+    catch (err) {}
 }
 
 
@@ -137,6 +159,7 @@ export {
     isChunkBytes,
     pickTimer,
     snapKeys,
+    muteThen,
     u8Len,
     safeTrace
 }

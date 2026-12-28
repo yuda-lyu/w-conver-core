@@ -1407,6 +1407,33 @@ describe('unit-chunks', function() {
             assert.deepStrictEqual(await outcome(t.s.promise), { ok: false, e: 'timeout' })
         })
 
+        it('emit回傳之thenable於讀取或呼叫then時拋錯: 隔離(不外洩、不視為失敗), 獲ack後照常完成且不殘留計時器', async function() {
+            let boom = () => {
+                throw new Error('boom')
+            }
+            for (let [name, v] of [['呼叫', { then: boom }], ['讀取', Object.defineProperty({}, 'then', { get: boom })]]) {
+                let h = mk(8, {}, () => v)
+                assert.strictEqual(h.acks.length, 2, name)
+                h.acks[0]({ ok: true })
+                h.acks[1]({ ok: true })
+                assert.deepStrictEqual(await h.s.promise, { total: 2, bytes: 8 }, name)
+                assert.strictEqual(h.timer.pending(), 0, name)
+            }
+        })
+
+        it('trace之ack事件內cancel: 其後不再呼叫onAck, 以cancel之值落定', async function() {
+            let h = mk(8, {
+                trace: (type) => {
+                    if (type === 'ack') {
+                        h.s.cancel('stop')
+                    }
+                }
+            })
+            h.acks[0]({ ok: true })
+            assert.deepStrictEqual(h.prog, [])
+            assert.deepStrictEqual(await outcome(h.s.promise), { ok: false, e: 'stop' })
+        })
+
     })
 
 })

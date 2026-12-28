@@ -51,11 +51,22 @@ function encodeEnvelope(env) {
     if (!isPlainObj(env)) {
         throw new Error('invalid env: must be a plain object')
     }
-    let r
     try {
         if (chkReadable(env, DEEP) !== '') {
             return { ok: false }
         }
+    }
+    catch (err) {
+        return { ok: false }
+    }
+    return pack(env)
+}
+
+
+//pack, 封套序列化(不檢查可讀, 供已知可讀者直接使用)
+function pack(env) {
+    let r
+    try {
         r = obj2u8arr(env, { returnWithStateAndMsg: true })
     }
     catch (err) {
@@ -99,8 +110,27 @@ function decodeEnvelope(bytes) {
 }
 
 
+/**
+ * 換掉已編碼封套之authorization(內部使用, 不匯出於入口): 供「資料於呼叫當下編碼, 權杖於送出前才取得」者, 結果與以該authorization直接編碼者逐位元組相同
+ *
+ * authorization須為原封套之最末鍵(鍵序不變)
+ *
+ * @param {Uint8Array} bytes 輸入encodeEnvelope所得之位元組
+ * @param {String} authorization 輸入authorization字串
+ * @returns {Object} 回傳{ ok: true, bytes }, bytes無法解回封套者為{ ok: false }
+ */
+function withAuthorization(bytes, authorization) {
+    let env = decodeEnvelope(bytes)
+    if (env === null) {
+        return { ok: false }
+    }
+    return pack({ ...env, authorization }) //env為本函數剛解出之純資料, 不必再檢查可讀(大型資料之檢查與序列化同階)
+}
+
+
 export {
     toU8,
     encodeEnvelope,
-    decodeEnvelope
+    decodeEnvelope,
+    withAuthorization
 }

@@ -2,7 +2,7 @@ import isu8arr from 'wsemi/src/isu8arr.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
 import isCallbackFun from 'wsemi/src/isCallbackFun.mjs'
 import { RE_ID, ACK_CODES, ERR } from './protocol.mjs'
-import { isPosInt, isTimerMs, pickTimer, snapKeys, safeTrace } from './_util.mjs'
+import { isPosInt, isTimerMs, pickTimer, snapKeys, safeTrace, muteThen } from './_util.mjs'
 
 
 /**
@@ -56,7 +56,7 @@ function maxChunks(maxMessageBytes, chunkBytes) {
  * promise之reject值為固定詞彙或呼叫端給之值: 'timeout'(某片ackTimeoutMs內無ack)、'disconnected'(emit回傳false或拋錯)、ack所帶之代碼(須為{ ok: false, code }且code屬ACK_CODES; 其餘含ok為其他型別、ACK_CODES以外或ack畸形者為'protocol error')、
  * 'protocol error'(bytes長度為0)、cancel(code)之code(原樣); 只認第一次落定, 其後之ack與逾時忽略; 落定即清除全部計時器並釋放訊息位元組
  *
- * emit於其內同步呼叫ack者, 該ack立即處理(可續送下一片或直接落定), 其後emit才回false或拋錯者不再生效; emit回非布林(如undefined)視為已送出, 只有=== false為失敗; emit回傳之Promise被拒絕者隔離(不成為未處理之rejection, 亦不視為失敗)
+ * emit於其內同步呼叫ack者, 該ack立即處理(可續送下一片或直接落定), 其後emit才回false或拋錯者不再生效; emit回非布林(如undefined)視為已送出, 只有=== false為失敗; emit回傳之Promise被拒絕者、回傳值於讀取或呼叫then時拋錯者皆隔離(不成為未處理之rejection, 亦不視為失敗)
  *
  * @memberof WConvercr
  * @param {Object} opt 輸入設定物件
@@ -84,9 +84,10 @@ function sendChunks(opt) {
  * 供會期層先登記控制物件、再送第一片: 送第一片時(emit、trace)同步重入之呼叫者所見之登記簿已含該外送, 重入之取消、結束連線與名額判定皆作用得到
  *
  * @param {Object} opt 輸入設定物件(同sendChunks)
+ * @param {Function} [onSettled] 輸入落定時同步呼叫之函數(供會期層於落定當下自登記簿移除; promise之處理器晚一個微任務, 其間登記簿會多計已落定者)
  * @returns {Object} 回傳{ promise, cancel(code), isSettled(), start() }; opt不合時同步拋錯invalid opt.<鍵>: ...
  */
-function prepareSend(opt) {
+function prepareSend(opt, onSettled) {
     if (!isPlainObj(opt)) {
         throw new Error('invalid opt: must be a readable object')
     }
@@ -152,6 +153,9 @@ function prepareSend(opt) {
         }
         timers.clear()
         bytes = null //傳輸層可能於斷線前仍持有未回之ack回呼(其閉包含本函數之環境), 落定即釋放訊息位元組
+        if (onSettled) {
+            onSettled()
+        }
         if (ok) {
             res(v)
         }
@@ -192,7 +196,7 @@ function prepareSend(opt) {
         if (trace) {
             trace('ack', { id, seq })
         }
-        if (onAck !== null) {
+        if (onAck !== null && !settled) { //trace內同步取消者不再通知進度
             try {
                 let r2 = onAck(ackedBytes, n)
                 if (r2 && typeof r2.then === 'function') {
@@ -244,9 +248,7 @@ function prepareSend(opt) {
                 catch (err) {
                     b = false
                 }
-                if (b && typeof b.then === 'function') {
-                    b.then(null, () => {}) //emit回傳之Promise被拒絕者不成為未處理之rejection(失敗只以同步之false表示)
-                }
+                muteThen(b) //emit回傳之Promise被拒絕、讀取或呼叫then時拋錯者皆隔離(失敗只以同步之false表示)
                 if (b === false) {
                     finish(false, ERR.DISCONNECTED)
                     return

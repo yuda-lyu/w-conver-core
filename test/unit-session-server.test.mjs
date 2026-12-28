@@ -219,14 +219,14 @@ describe('unit-session-server', function() {
         //§7.3(10) 第 1 列
         it('verifyConn給了而非函數: 全部拒絕, 並於建立後之下一個微任務發出一則error', guarded(async() => {
             for (let bad of ['yes', 1, {}]) {
-                let n = 0
                 let s = mkSrv({ opt: { verifyConn: bad } })
                 assert.deepStrictEqual(s.ev, [], '建立當下尚未發出')
                 await Promise.resolve()
                 assert.deepStrictEqual(errs(s), ['invalid verifyConn: must be a function, all connections will be denied'])
                 assert.ok(ERR_CODES.includes(errs(s)[0]))
                 assert.strictEqual(await s.ss.checkConn({ apiType: 'connect', authorization: '' }), false)
-                assert.strictEqual(n, 0)
+                assert.strictEqual(await s.ss.checkConn({ apiType: 'execute', authorization: '' }), false)
+                assert.strictEqual(errs(s).length, 1, '每次拒絕不再另發error')
             }
         }))
 

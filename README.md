@@ -141,7 +141,7 @@ ss.stopSessions()
 | --- | --- | --- |
 | `id` | 是 | 非空字串, 連線識別; 同時存在之連線不可重複(重複者以`'protocol error'`關閉); 即`execute`之`ctx.clientId`、`connIds()`、`pushTo(clientId)`所用之值 |
 | `sendChunk(meta, bytes, ackCb)` | 是 | 送出一片: `meta`為`{ id, seq, total }`, `bytes`為`Uint8Array`; 對端收下後須以`{ ok, code }`呼叫`ackCb`(`code`屬`ACK_CODES`)。回傳`false`表示無法送出(視同斷線); 回傳`{ release() }`者, 本套件於該訊息全部片段落定時呼叫`release()`(如釋放傳輸之緩衝; 每片所回之物件各呼叫恰一次, 訊息已落定後才回傳者隨即呼叫〔至遲於落定後之微任務〕; 落定含全部片段ack、逾時、負ack、取消與斷線); 其他回傳值(`undefined`、`true`)視為已送出、無須釋放 |
-| `sendControl(obj)` | 是 | 送出控制訊息: `{ t: 'hello', v, chunkBytes, maxMessageBytes }`(伺服端之hello, 轉接層可再附加傳輸專屬之鍵如心跳間隔)與`{ t: 'partial expired', id }`; 對端收到後分別呼叫`cs.onHello(obj)`與`cs.onPartialExpired(obj.id)`。同步拋錯視為未送出(伺服端之hello未送出者不公告ready並以`terminate('disconnected')`結束該連線); 其回傳值(含被拒絕之Promise)被忽略 |
+| `sendControl(obj)` | 是 | 送出控制訊息: `{ t: 'hello', v, chunkBytes, maxMessageBytes }`(伺服端之hello, 轉接層可再附加傳輸專屬之鍵如心跳間隔)與`{ t: 'partial expired', id }`; 對端收到後分別呼叫`cs.onHello(obj)`與`cs.onPartialExpired(obj.id)`。同步拋錯視為未送出(伺服端之hello未送出者不公告ready並以`terminate('disconnected')`結束該連線); 送出伺服端hello之期間該連線已結束或會期已停止者亦不公告; 其回傳值(含被拒絕之Promise)被忽略 |
 | `close(reason)` | 是 | 關閉連線; `reason`恆為`ERR_CODES`之一(如`'permission denied'`、`'protocol error'`、`'protocol version mismatch'`、`'disconnected by server'`)。對端(用戶端)依`reason`與傳輸之關閉碼呼叫核心入口, 對照見下方〈對端關閉之原因與核心入口對照〉表(`'permission denied'`→`cs.onDenied()`; `'protocol error'`、`'protocol version mismatch'`→`cs.emit('error', reason)`後`cs.shutdown(reason)`, 永久; `'disconnected by server'`→`cs.onDisconnect({ reason, code: 'disconnected by server' })`, 暫時) |
 | `terminate(reason)` | 否 | 強制中斷(ack逾時等「已交給傳輸之位元組無從收回」時用; `reason`為`'timeout'`(ack逾時)、`'protocol error'`(握手逾時)或`'disconnected'`(hello送出失敗)); 未提供則改用`close` |
 | `address`、`query`、`headers` | 否 | 連線之位址(字串)、查詢與標頭; 原樣交給`verifyConn`(及`ctx.address`) |
@@ -191,11 +191,11 @@ ss.stopSessions()
 | `ss.emit(name, ...args)`、`cs.emit(name, ...args)` | 供轉接層發事件(逐一隔離監聽者); `name`須為非空字串, 否則同步拋錯 |
 | `cs.hello()` | 客戶端hello之內容`{ v, chunkBytes }`(不含`t`與`authorization`, 由轉接層加上) |
 | `cs.getAuthorization()` | 取權杖並組成`${tokenType} ${token}`; `getToken`拋錯或reject時發`error('getToken failed')`並reject `'getToken failed'` |
-| `cs.onConnect(conn)`、`cs.onHello(h)`、`cs.onChunk(meta, bytes, ack)`、`cs.onPartialExpired(id)`、`cs.onViolation()` | 見上方呼叫順序; 同一連線重複之`cs.onHello`忽略(不重建組裝槽、不重發`connOpen`); `cs.onViolation`自`cs.onConnect`起生效 |
+| `cs.onConnect(conn)`、`cs.onHello(h)`、`cs.onChunk(meta, bytes, ack)`、`cs.onPartialExpired(id)`、`cs.onViolation()` | 見上方呼叫順序; 同一連線重複之`cs.onHello`忽略(不重建組裝槽、不重發`connOpen`); `cs.onViolation`自`cs.onConnect`起生效; 先前之連線未通報中斷即再呼叫`cs.onConnect`者, 先前之連線視為中斷, 新連線就位後才發`connClose('disconnected')`(監聽者內呼叫`cs.close()`者關閉新連線) |
 | `cs.onDisconnect({ reason, code })` | 傳輸中斷(暫時): 在途呼叫以`code`落定, 等候hello者保留; **無現行連線(從未`cs.onConnect`、已被核心視為中斷、或已永久關閉)時為空操作**(不發`connClose`、不影響排隊中之呼叫), 轉接層於傳輸之關閉事件到來而不確定核心狀態時可放心呼叫; 永久關閉所發之`error`事件期間(連線尚未收尾)呼叫者, 直接完成永久關閉之收尾(`connClose`恰發一次, 原因為永久關閉之原因) |
 | `cs.onDenied()` | 握手被伺服端拒絕: 發`error('permission denied')`並永久關閉 |
 | `cs.shutdown(code)` | 永久關閉(冪等, 首個原因為準; `code`不屬`ERR_CODES`者取`'disconnected'`): 全部排隊與在途呼叫及其後之呼叫以`code`落定; 有現行連線者以`conn.close(code)`關閉並發`connClose(code)`(無現行連線者不呼叫`close`、不發`connClose`); **不發`error`事件**(要發者先自行`cs.emit('error', code)`; 接在`cs.onDisconnect`之後呼叫亦可); 轉接層放棄重連時呼叫`cs.shutdown('disconnected')` |
-| `cs.execute(func, input, cbProgress, ropt)`、`cs.push(data, cbProgress, ropt)`、`cs.close()` | 使用端之呼叫、推送與關閉; `cs.close()`恆resolve |
+| `cs.execute(func, input, cbProgress, ropt)`、`cs.push(data, cbProgress, ropt)`、`cs.close()` | 使用端之呼叫、推送與關閉; `input`與`data`於呼叫當下即編碼(見〈失敗通道〉); `cs.close()`恆resolve |
 
 wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOptReader`)之簽名與失敗語意以wsemi自身文件為準, 本套件不重述; 轉接層對其拋錯與回傳值須自行防禦。
 
@@ -215,7 +215,7 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 | 使用端關閉(`cs.close()`) | 轉接層於`cs.close()`後結束傳輸(核心已對現行連線呼叫`conn.close('closed')`) | `'closed'`(先前已永久關閉者為其首個原因) | 永久 |
 - 所有計時器(hello逾時、ack逾時、組裝逾時、閒置逾時)經`o.timer`(未給用全域計時器), 每個計時事件皆可由`trace`(或`onTrace`)觀察; 呼叫落定、連線關閉與`stopSessions`後不殘留計時器。
 - 事件(`wo`): 伺服端`'execute'(func, input, pm, ctx)`、`'clientPush'(data, ctx)`、`'connChange'(ids)`、`'error'(msg)`; 用戶端`'serverPush'(data, ctx)`、`'connOpen'`、`'connClose'(reason)`、`'connReconnect'`、`'error'(msg)`。核心自己發之`error`事件只發固定詞彙字串(`ERR_CODES`之一), 不含遠端之值; 轉接層經`ss.emit`、`cs.emit`發事件時參數原樣轉發(核心不改寫), 轉接層發`error`前須自行轉為固定詞彙(傳輸底層之錯誤只進診斷, 不進事件)。監聽者拋錯或回傳被拒絕之Promise時被隔離。
-- 事件之細則: `execute(func, input, pm, ctx)`之`ctx`為凍結之`{ clientId, address }`, `clientPush(data, ctx)`之`ctx`為凍結之`{ clientId, address, mode }`(`mode`只是語意標記, 伺服端不轉送); `pm`第一次落定為準; 無監聽者回`'no handler'`, 全部監聽者皆同步拋錯或其回傳之Promise被拒絕而`pm`未落定回`'handler error'`(另發一次`error('listener threw')`)。`req`先回ack再派發`execute`, `push`先發`clientPush`再回ack; `connChange(ids)`之`ids`為在線連線id之副本, 握手通過時與連線結束時各發一次(`stopSessions`造成之結束不發)。轉接層自有之計時事件(心跳、重連、啟動逾時等)可用wsemi `getTrace({ onTrace: po.onTrace })`取得與核心同一個`onTrace`出口。
+- 事件之細則: `execute(func, input, pm, ctx)`之`ctx`為凍結之`{ clientId, address }`, `clientPush(data, ctx)`之`ctx`為凍結之`{ clientId, address, mode }`(`mode`只是語意標記, 伺服端不轉送); `pm`第一次落定為準; 無監聽者回`'no handler'`, 全部監聽者皆同步拋錯或其回傳之Promise被拒絕而`pm`未落定回`'handler error'`(另發一次`error('listener threw')`)。`req`先回ack再派發`execute`, `push`先發`clientPush`再回ack; `connChange(ids)`之`ids`為在線連線id之副本, 握手通過時(伺服端hello送出之後)與連線結束時各發一次(`stopSessions`造成之結束不發; 送出伺服端hello之期間即結束者兩次皆不發)。轉接層自有之計時事件(心跳、重連、啟動逾時等)可用wsemi `getTrace({ onTrace: po.onTrace })`取得與核心同一個`onTrace`出口。
 - 外送與名額: 伺服端每連線有兩項以`maxInflightPerConn`計之上限。**名額**(請求與其回覆): 用戶端之`execute`自收到起占用一個名額, 至其回覆之外送落定(回覆之全部片段獲ack、被`cancel`停止、ack逾時或負ack、或連線結束)才釋放; 監聽者落定`pm`並不釋放, 回覆已送出而尚未獲ack者仍占名額; 用戶端之`push`(無回覆)自收到起占用名額, 至驗證通過即釋放(**先釋放名額**, 再發出`clientPush`、回ack; 故`clientPush`監聽者執行時該`push`已不占名額)。故每連線「執行中之請求」與「未落定之回覆」合計不超過`maxInflightPerConn`, 外送之片數、待辦之ack計時器與已編碼位元組之總量因而有界: 對端即使不回ack而連送請求, 超額者於收到時即以ack回`'too many pending'`(容量類拒收, 不計協定違規); 同`id`之請求於其前一則之執行中或回覆未落定時再來, 以`'protocol error'`拒收並計違規(傳送中之回覆不被覆寫, `cancel`仍能停止之)。**慢速連線**: 對端遲遲未ack回覆時, 新請求會因名額被占滿而得`'too many pending'`(此為預期之背壓, 用戶端可稍後重試, 或調高`maxInflightPerConn`)。**外送上限**(推送): `ss.pushAll`、`ss.pushTo`於該連線之外送(含傳送中之回覆)達`maxInflightPerConn`時reject `'server busy'`; 回覆本身不因此被拒(其數量已受名額約束)。外送之控制物件**先登記、再送出第一片**(登記後才呼叫`conn.sendChunk`、發`send-chunk`事件): 於第一片送出之同步流程內(`conn.sendChunk`、`trace`回呼)重入`ss.pushTo`、`ss.pushAll`者, 所見之外送數已含該筆外送, 故不超過`maxInflightPerConn`; 於其中結束連線者, 該外送隨連線結束取消, 不殘留計時器。用戶端之`cancel`只標記取消(遲到之回覆被丟棄)並停止傳送中之回覆, 不提早釋放仍在執行之處理之名額(名額計的是仍在執行之處理)。
 
 ## 身分驗證責任
@@ -224,6 +224,7 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 ## 失敗通道
 - 用戶端`execute`、`push`: 成功resolve伺服端`pm.resolve`之值(`0`、`false`、`''`、`null`原樣; `undefined`為`undefined`; `NaN`為`null`); `push`成功resolve `undefined`。
 - 失敗reject固定詞彙(`ERR_CODES`): `'disconnected'`、`'disconnected by server'`、`'closed'`、`'timeout'`、`'aborted'`、`'permission denied'`、`'message too large'`、`'too many pending'`、`'server busy'`、`'partial expired'`、`'no handler'`、`'handler error'`、`'protocol error'`、`'protocol version mismatch'`、`'getToken failed'`、`'invalid …: …'`(參數無效)等; 或伺服端`pm.reject`之值(遮罩後; 不可序列化者為`'handler error'`); 以`{ signal }`中止者reject該`signal.reason`。
+- 送出之內容以呼叫當下為準: `execute`之`input`與`push`、`pushAll`、`pushTo`之`data`於呼叫當下即編碼, `pm.resolve`、`pm.reject`之值於其呼叫當下即編碼(`pm.resolve`給Promise者於其落定時編碼); 返回後改動原物件不影響送出之內容。不可序列化之`input`與`data`當下即拒收(用戶端`'invalid input: must be serializable'`, 未連線時亦同; 伺服端推送`'invalid output: must be serializable'`)。編碼為同步作業, 其耗時計入該次呼叫; 用戶端等候連線期間保留編碼後之位元組, 不保留原物件。用戶端之權杖仍於送出前才取得, 與前次取得者不同時須重新編碼一次。
 - `cs.close()`恆resolve, 其永久關閉之原因為`'closed'`; 但永久關閉以**首個原因為準**: 先前已因他因永久關閉者(如`'protocol error'`、`'permission denied'`), `cs.close()`不改寫, 在途與其後之呼叫以該首個原因落定。`cs.close()`之後之呼叫依檢查順序reject: `execute`之`func`無效者`'invalid func: must be a non-empty string'`(引數錯誤, 先於關閉判定)、`opt.signal`無效者`'invalid opt.signal: must be an AbortSignal'`、`signal`已中止者該`signal.reason`, 其餘為永久關閉之首個原因(通常`'closed'`)。`ss.pushAll`、`ss.pushTo`於停止中reject `'disconnected'`。
 - 永不懸置: `execute`、`push`、`pushAll`、`pushTo`、`close`必然落定(依序受ack逾時、組裝逾時、閒置逾時、`signal`與永久關閉約束); 無uncaught exception或unhandled rejection。此保證限於本套件掌握之期限: 使用端自行決定何時落定之等待(`getToken`之Promise、伺服端監聽者之`pm`)不在其內, 此時`opt.timeout`設為`0`(不限閒置)且未給`signal`之呼叫會持續等待至使用端落定或會期永久關閉。
 
@@ -257,6 +258,17 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 ## Breaking changes
 - 協定版本2; 與協定版本1不互通。`opt.strSplitLength`與用戶端`opt.token`已移除(給了值即同步拋錯), 分別改用`opt.chunkBytes`與`opt.getToken`。
 - 對端行為之收緊(協定版本不變; 協定版本2之合法對端不受影響): 多片訊息之非末片短於`Math.min(chunkBytes, MIN_CHUNK_BYTES)`者, `createAssembler`與兩端會期層以`'protocol error'`拒收並計違規(原只要求`1 ≤ 長度 ≤ chunkBytes`); 用戶端於進行中之`execute`收到片段`id`與封套`id`皆為該`execute`之`id`、封套種類為`push`之訊息, 以`'protocol error'`落定該呼叫並計違規(原會重設該呼叫之閒置逾時而不使其前進)。`sendChunks`之用法不變。
+- 晚於1.0.11之版本(線上格式不變, 與先前版本互通):
+
+| 項目 | 改前 | 改後 | 使用端該怎麼改 |
+| --- | --- | --- | --- |
+| `cs.execute`、`cs.push`之輸入 | 送出前才編碼: 呼叫後改動原物件會改變送出之內容; 不可序列化者待連線後才拒收 | 呼叫當下即編碼, 不可序列化者當下即拒收(未連線時亦同) | 倚賴「呼叫後再填值」者改為填妥後才呼叫。大型資料之編碼耗時改計入呼叫本身; 未連線時大量排隊者, 每則保留其編碼後之位元組 |
+| `pm.resolve`、`pm.reject`之值 | 其後之微任務才編碼 | 呼叫當下即編碼(`pm.resolve`給Promise者於其落定時) | 同上 |
+| 伺服端`connChange` | 送出伺服端hello之期間連線已結束或會期已停止者仍發 | 不發; 未公告過之連線結束時亦不發 | 通常不必改; 以`connChange`次數推算連線數者改讀其`ids` |
+| 用戶端`push`之落定 | 收到與該`push`同`id`而組裝逾時之片段者, 以`'partial expired'`落定 | 不受其影響, 仍以自身之ack落定 | 不必改 |
+| 讀取時拋錯之設定鍵 | 已移除之鍵(`strSplitLength`、`token`)、`ss.attach`之`opt.verified`、`o.diag`、`o.trace`、`o.timer`視同未給 | 視同給了而無效, 同步拋出各鍵原有之錯誤 | 修正該設定物件 |
+| 客戶端hello之鍵讀取時拋錯 | `chunkBytes`、`authorization`視同未給 | 視同版本不合而結束連線 | 轉接層交給`h.onHello`者須為可讀之一般物件(由線上解出者皆是) |
+| `ropt.signal`無法掛上監聽者 | `execute`、`push`以該例外拒收 | 以`'invalid opt.signal: must be an AbortSignal'`拒收並發`error` | 不必改 |
 
 ## Documentation
 [JSDoc](https://yuda-lyu.github.io/w-conver-core/docs/)

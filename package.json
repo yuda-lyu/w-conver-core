@@ -1,6 +1,6 @@
 {
   "name": "w-conver-core",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "與傳輸無關之w-conver協定與會期核心",
   "main": "dist/w-convercr.umd.js",
   "dependencies": {

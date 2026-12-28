@@ -410,6 +410,22 @@ describe('unit-readSessionOpt', function() {
             assert.throws(() => run({ strSplitLength: 1, token: 'x' }, 'server'), { message: MSG_STR })
         })
 
+        //§7.3(9) 第 1 列
+        //§7.3(9) 第 2 列
+        it('已移除之鍵之取值器拋錯: 視為給了值, 同步throw同一固定訊息(伺服端不檢查token)', function() {
+            let bad = (k) => Object.defineProperty({}, k, {
+                enumerable: true,
+                get: () => {
+                    throw new Error('boom')
+                }
+            })
+            for (let side of SIDES) {
+                assert.throws(() => run(bad('strSplitLength'), side), { message: MSG_STR }, side)
+            }
+            assert.throws(() => run(bad('token'), 'client'), { message: MSG_TOKEN })
+            run(bad('token'), 'server')
+        })
+
     })
 
 

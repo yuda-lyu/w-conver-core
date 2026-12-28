@@ -29,7 +29,7 @@
 <nav >
     
     
-    <h2><a href="index.html">Home</a></h2><h3>Global</h3><ul><li><a href="global.html#createKit">createKit</a></li><li><a href="global.html#isChunkBytes">isChunkBytes</a></li><li><a href="global.html#isPosInt">isPosInt</a></li><li><a href="global.html#isTimerMs">isTimerMs</a></li><li><a href="global.html#pickTimer">pickTimer</a></li><li><a href="global.html#prepareSend">prepareSend</a></li><li><a href="global.html#safeTrace">safeTrace</a></li><li><a href="global.html#snapKeys">snapKeys</a></li><li><a href="global.html#u8Len">u8Len</a></li></ul>
+    <h2><a href="index.html">Home</a></h2><h3>Global</h3><ul><li><a href="global.html#createKit">createKit</a></li><li><a href="global.html#isChunkBytes">isChunkBytes</a></li><li><a href="global.html#isPosInt">isPosInt</a></li><li><a href="global.html#isTimerMs">isTimerMs</a></li><li><a href="global.html#muteThen">muteThen</a></li><li><a href="global.html#pickTimer">pickTimer</a></li><li><a href="global.html#prepareSend">prepareSend</a></li><li><a href="global.html#safeTrace">safeTrace</a></li><li><a href="global.html#snapKeys">snapKeys</a></li><li><a href="global.html#u8Len">u8Len</a></li><li><a href="global.html#withAuthorization">withAuthorization</a></li></ul>
     
 </nav>
 
@@ -49,7 +49,7 @@
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
 import isAbortSignal from 'wsemi/src/isAbortSignal.mjs'
 import { PROTOCOL_VERSION, ERR, ERR_CODES, ACK_CODES } from './protocol.mjs'
-import { encodeEnvelope, decodeEnvelope, toU8 } from './envelope.mjs'
+import { encodeEnvelope, decodeEnvelope, toU8, withAuthorization } from './envelope.mjs'
 import { createAssembler } from './assembler.mjs'
 import { createKit, okConn } from './_kit.mjs'
 import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
@@ -70,6 +70,7 @@ import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
  * 入站方法(onHello、onChunk、onPartialExpired、onViolation、onDisconnect)不辨識事件來自哪一條連線: 轉接層須丟棄舊連線之遲到事件(以連線物件或世代比對), 否則舊連線之事件會作用於新連線; 惟已無連線(已中斷或永久關閉)時遲到之片靜默丟棄
  * 握手期限: 核心於onConnect起算ackTimeoutMs, 逾時視同hello不合而永久關閉; 轉接層若自傳輸建立起另有握手期限(含升級前之階段), 且逾時須能重連, 應於其期限屆至時自行結束該傳輸並呼叫onDisconnect(核心之計時器隨之清除)
  *
+ * 送出之內容: execute與push之輸入於呼叫當下即編碼, 返回後改動原物件不影響送出之內容; 不可序列化者當下即以'invalid input: must be serializable'拒收(未連線時亦同); 排隊期間保留編碼後之位元組而不保留原物件; 權杖仍於送出前才取得
  * 佇列政策: 等候hello之呼叫跨重連保留, 直到其自身之timeout、signal或永久關閉; 已送出任一片之呼叫(在途)於onDisconnect時以其code落定('disconnected'或'disconnected by server')
  * 永久關閉只有四條路徑: cs.shutdown(code)(含cs.close())、cs.onDenied()、協定版本不合、累計3次協定違規; onDisconnect恆為暫時中斷
  *
@@ -171,23 +172,32 @@ function createClientSession(o) {
         failPermanent(ERR.PROTOCOL_VERSION_MISMATCH)
     }
 
-    //disconnectCore, 本次連線中斷(暫時): 已送出任一片者(在途)以code落定, 等待hello者保留至下次連線
-    function disconnectCore(reason, code) {
-        if (conn === null) {
-            return
-        }
-        if (closedCode !== null) {
-            //已永久關閉而連線尚未收尾(failPermanent於發error期間, 監聽者同步使轉接層呼叫onDisconnect): 改走永久關閉之收尾,
-            //全部呼叫以終態原因落定、connClose之原因為終態原因且恰一次(其後failPermanent之shutdown因已無連線而不重複)
-            shutdown(closedCode)
-            return
-        }
+    //detach, 現行連線之狀態結束(只改狀態, 不呼叫conn之成員與監聽者): 已送出任一片者(在途)以code落定, 等待hello者保留至下次連線
+    function detach(code) {
         conn = null
         resetConn()
         for (let rec of [...calls.values()]) {
             if (rec.isSent()) {
                 rec.settle(false, code)
             }
+        }
+    }
+
+    //disconnectCore, 本次連線中斷(暫時): 先結束連線狀態, 再呼叫外部函數(kill為true者強制中斷傳輸、發事件)——外部函數內同步連上之新連線因而不受影響
+    function disconnectCore(reason, code, kill) {
+        if (conn === null) {
+            return
+        }
+        if (closedCode !== null) {
+            //已永久關閉而連線尚未收尾(failPermanent於發error期間, 監聽者同步使轉接層呼叫onDisconnect, 或ack逾時): 改走永久關閉之收尾(以終態原因close, 不另terminate),
+            //全部呼叫以終態原因落定、connClose之原因為終態原因且恰一次(其後failPermanent之shutdown因已無連線而不重複)
+            shutdown(closedCode)
+            return
+        }
+        let cn = conn
+        detach(code)
+        if (kill) {
+            closeConn(cn, reason, true)
         }
         if (code === ERR.DISCONNECTED_BY_SERVER) {
             emitError(ERR.DISCONNECTED_BY_SERVER)
@@ -197,13 +207,9 @@ function createClientSession(o) {
 
     //lostConn, 本端中斷該連線(ack逾時): 通知傳輸強制中斷, 並視同傳輸已中斷
     function lostConn(cn, reason) {
-        if (conn !== cn) {
-            return
+        if (conn === cn) {
+            disconnectCore(reason, ERR.DISCONNECTED, true)
         }
-        if (closedCode === null) {
-            closeConn(cn, reason, true) //已永久關閉者由disconnectCore之永久關閉收尾以終態原因關閉(不另terminate)
-        }
-        disconnectCore(reason, ERR.DISCONNECTED)
     }
 
     //guard, 內部處理之非預期例外不外洩至轉接層: 記診斷並中斷本次連線
@@ -220,8 +226,8 @@ function createClientSession(o) {
     }
 
     //startOut, 對現行連線送出一則訊息之全部片段; ack逾時者中斷該連線
-    //register(h)於送第一片之前呼叫(控制物件先登記再送): 送第一片時(conn.sendChunk、trace)同步重入之落定、取消、結束連線取消得到該外送
-    function startOut(id, bytes, alive, onAck, register) {
+    //register(h)於送第一片之前呼叫(控制物件先登記再送): 送第一片時(conn.sendChunk、trace)同步重入之落定、取消、結束連線取消得到該外送; unregister(h)於落定當下呼叫
+    function startOut(id, bytes, alive, onAck, register, unregister) {
         let cn = conn
         return kit.startSend({
             conn: cn,
@@ -232,6 +238,7 @@ function createClientSession(o) {
             onAck,
             onTimeout: () => lostConn(cn, ERR.TIMEOUT),
             register,
+            unregister,
         })
     }
 
@@ -244,11 +251,8 @@ function createClientSession(o) {
         if (!enc.ok) {
             return
         }
-        startOut(genID(), enc.bytes, () => true, null, (h) => {
-            outs.add(h) //連線結束(斷線、永久關閉、換連線)時於resetConn取消, 不殘留ack計時器; 先於第一片登記, sendChunk內同步結束連線者亦取消得到
-            let del = () => outs.delete(h)
-            h.promise.then(del, del)
-        })
+        //連線結束(斷線、永久關閉、換連線)時於resetConn取消, 不殘留ack計時器; 先於第一片登記, sendChunk內同步結束連線者亦取消得到
+        startOut(genID(), enc.bytes, () => true, null, (h) => outs.add(h), (h) => outs.delete(h))
     }
 
     //waitHello, 回傳{ promise, cancel }: 呼叫落定(中止、逾時)時以cancel移除其等待者(不留至hello或關閉)
@@ -304,6 +308,7 @@ function createClientSession(o) {
     }
 
     //call, execute與push之共用流程
+    //輸入於呼叫當下即編碼: 呼叫返回後改動原物件不影響送出之內容, 不可序列化者當下即拒收(不待連線)
     function call(kind, buildEnv, cbProgress, ropt) {
         return new Promise((resolve, reject) => {
             let sg = readSignal(ropt)
@@ -313,16 +318,37 @@ function createClientSession(o) {
                 return
             }
             let signal = sg.signal
-            if (signal !== null &amp;&amp; signal.aborted) {
-                reject(signal.reason)
-                return
+
+            //refused, 已中止或已永久關閉者以其原因落定
+            let refused = () => {
+                if (signal !== null &amp;&amp; signal.aborted) {
+                    reject(signal.reason)
+                    return true
+                }
+                if (closedCode !== null) {
+                    reject(closedCode)
+                    return true
+                }
+                return false
             }
-            if (closedCode !== null) {
-                reject(closedCode)
+            if (refused()) {
                 return
             }
 
+            //權杖於送出前才取得: 先以最近一次之權杖編碼, 屆時權杖不同者才換掉(見drive)
             let id = genID()
+            let encAuth = lastAuth
+            let enc = encodeEnvelope(buildEnv(id, encAuth))
+            if (refused()) {
+                return //編碼時執行使用端之取值器與toJSON, 其內可同步中止或關閉: 以現行狀態為準
+            }
+            if (!enc.ok) {
+                reject(ERR.INVALID_INPUT)
+                return
+            }
+            let bytes = enc.bytes
+            buildEnv = null //已編碼: 不再持有使用端之輸入(排隊期間只留編碼後之位元組)
+
             let done = false
             let idle = null
             let sender = null
@@ -376,11 +402,11 @@ function createClientSession(o) {
                         if (done) {
                             return
                         }
+                        let wasSent = sent
+                        rec.settle(false, ERR.TIMEOUT) //先提交本地終態, 再通知觀察者與伺服端(trace與cancel之送出可同步重入, 不得使已逾時之呼叫被同步交付之回覆蓋過)
                         if (trace) {
                             trace('execute-timeout', { id })
                         }
-                        let wasSent = sent
-                        rec.settle(false, ERR.TIMEOUT) //先提交本地終態, 再通知伺服端(cancel之送出可同步重入, 不得使已逾時之呼叫被同步交付之回覆蓋過)
                         if (wasSent) {
                             sendCancel(id)
                         }
@@ -403,11 +429,17 @@ function createClientSession(o) {
                         sendCancel(id)
                     }
                 }
-                signal.addEventListener('abort', onAbort, { once: true })
+                try {
+                    signal.addEventListener('abort', onAbort, { once: true })
+                }
+                catch (err) {
+                    rec.settle(false, ERR.INVALID_SIGNAL) //無法監聽中止者同無效之signal
+                    emitError(ERR.INVALID_SIGNAL)
+                    return
+                }
             }
 
-            //drive, 等hello → 取權杖(每呼叫只取一次) → 編碼 → 送出; 等候期間連線中斷者續等下一次連線之hello(排隊政策)
-            let bytes = null
+            //drive, 等hello → 取權杖(每呼叫只取一次) → 權杖與編碼時不同者換掉 → 送出; 等候期間連線中斷者續等下一次連線之hello(排隊政策)
             let drive = async() => {
                 for (;;) {
                     wh = waitHello()
@@ -426,14 +458,14 @@ function createClientSession(o) {
                             return
                         }
                         authorization = r.authorization
-                    }
-                    if (bytes === null) {
-                        let enc = encodeEnvelope(buildEnv(id, authorization))
-                        if (!enc.ok) {
-                            rec.settle(false, ERR.INVALID_INPUT)
-                            return
+                        if (authorization !== encAuth) {
+                            let enc2 = withAuthorization(bytes, authorization)
+                            if (!enc2.ok) {
+                                rec.settle(false, ERR.INVALID_INPUT)
+                                return
+                            }
+                            bytes = enc2.bytes
                         }
-                        bytes = enc.bytes
                     }
                     if (hello === null) {
                         continue
@@ -498,6 +530,7 @@ function createClientSession(o) {
 
     /**
      * 傳輸連上時呼叫: 清本次連線狀態並起hello計時(ackTimeoutMs, 逾時視同hello不合而永久關閉); 已永久關閉者以固定詞彙關閉該連線
+     * 先前之連線未通報中斷即再呼叫者: 先前之連線視為中斷(在途呼叫以'disconnected'落定), 新連線就位後才發connClose, 故監聽者內呼叫close()或再次onConnect者作用於新連線
      *
      * @memberof WConvercr
      * @function onConnect
@@ -512,20 +545,25 @@ function createClientSession(o) {
             closeConn(c, closedCode)
             return
         }
-        if (conn !== null) {
-            disconnectCore(ERR.DISCONNECTED, ERR.DISCONNECTED) //先前之連線未通報中斷: 視為已中斷
-        }
-        resetConn()
+        let replaced = conn !== null //先前之連線未通報中斷: 視為已中斷
+        detach(ERR.DISCONNECTED)
         conn = c
+        let due = () => conn === c &amp;&amp; hello === null &amp;&amp; closedCode === null
         helloTimer = setT(po.ackTimeoutMs, () => {
             helloTimer = null
-            if (conn === c &amp;&amp; hello === null &amp;&amp; closedCode === null) {
-                if (trace) {
-                    trace('hello-timeout', {})
-                }
+            if (!due()) {
+                return
+            }
+            if (trace) {
+                trace('hello-timeout', {})
+            }
+            if (due()) { //trace內同步換連線或關閉者不作用於現行連線
                 protocolMismatch()
             }
         })
+        if (replaced) {
+            emitSafe('connClose', ERR.DISCONNECTED) //新連線已就位才通知: 監聽者內同步關閉或再連上者作用於現行連線, 不被後續步驟蓋過
+        }
     }
 
     /**
@@ -559,7 +597,7 @@ function createClientSession(o) {
             timer: kit.timer,
             onExpire: (k, id) => {
                 let rec = calls.get(id)
-                if (rec) {
+                if (rec &amp;&amp; rec.kind === 'execute') { //伺服端送來之片段只能是execute之回覆; push之落定只看自身之ack與伺服端之通知
                     rec.settle(false, ERR.PARTIAL_EXPIRED)
                 }
             },
@@ -578,8 +616,14 @@ function createClientSession(o) {
         if (conn === null) {
             return //連線已結束(斷線或永久關閉)後之遲到片: 靜默丟棄(不回ack、不計違規、不發事件)
         }
+        let cn = conn
+        let hit = (code) => {
+            if (conn === cn) { //違規皆於回ack後才計: ack為外部函數, 其內同步換連線者不計入新連線
+                viol.hit(code)
+            }
+        }
         if (typeof ack !== 'function') {
-            viol.hit(ERR.PROTOCOL_ERROR) //每片須帶ack(與伺服端同)
+            hit(ERR.PROTOCOL_ERROR) //每片須帶ack(與伺服端同)
             return
         }
         let ackSafe = (r) => {
@@ -593,7 +637,7 @@ function createClientSession(o) {
         }
         if (inConn === null) {
             ackSafe({ ok: false, code: ERR.PROTOCOL_ERROR })
-            viol.hit(ERR.PROTOCOL_ERROR)
+            hit(ERR.PROTOCOL_ERROR)
             return
         }
         //meta(遠端輸入)只取一次快照, 組裝器與其後之關聯比對用同一份(取值器每次回不同值者不致使兩處各見一值)
@@ -609,7 +653,7 @@ function createClientSession(o) {
             }
             //伺服端不知客戶端之maxMessageBytes, 回覆過大屬容量差異而非協定違規
             if (r.violation &amp;&amp; r.code !== ERR.MESSAGE_TOO_LARGE) {
-                viol.hit(r.code)
+                hit(r.code)
             }
             return
         }
@@ -638,7 +682,7 @@ function createClientSession(o) {
             if (isExec) {
                 rec.settle(false, ERR.PROTOCOL_ERROR)
             }
-            viol.hit(ERR.PROTOCOL_ERROR)
+            hit(ERR.PROTOCOL_ERROR)
             return
         }
         if (isExec) {
@@ -661,7 +705,7 @@ function createClientSession(o) {
             }
             else {
                 rc.settle(false, ERR.PROTOCOL_ERROR)
-                viol.hit(ERR.PROTOCOL_ERROR)
+                hit(ERR.PROTOCOL_ERROR)
             }
             return
         }
@@ -747,7 +791,7 @@ function createClientSession(o) {
      * @memberof WConvercr
      * @function execute
      * @param {String} func 輸入函數名稱(非空字串)
-     * @param {*} [input] 輸入資料(須可序列化)
+     * @param {*} [input] 輸入資料(須可序列化), 於呼叫當下即編碼: 返回後改動原物件不影響送出之內容, 不可序列化者當下即拒收
      * @param {Function} [cbProgress] 輸入進度回調({ prog, p, m }), prog為0～100整數、p為已確認之位元組數、m為'upload'或'download'
      * @param {Object} [ropt] 輸入設定物件
      * @param {AbortSignal} [ropt.signal] 輸入中止訊號
@@ -765,7 +809,7 @@ function createClientSession(o) {
      *
      * @memberof WConvercr
      * @function push
-     * @param {*} data 輸入資料(須可序列化)
+     * @param {*} data 輸入資料(須可序列化), 於呼叫當下即編碼: 返回後改動原物件不影響送出之內容, 不可序列化者當下即拒收
      * @param {Function} [cbProgress] 輸入進度回調({ prog, p, m })
      * @param {Object} [ropt] 輸入設定物件
      * @param {String} [ropt.mode='deliver'] 輸入語意標記'broadcast'或'deliver'(其他值或讀取拋錯視為'deliver')
@@ -848,7 +892,7 @@ export {
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 06:57:36 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 17:05:39 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

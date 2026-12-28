@@ -6,7 +6,7 @@ import isPlainObj from 'wsemi/src/isPlainObj.mjs'
 import { ERR, ERR_CODES } from './protocol.mjs'
 import { prepareSend } from './chunks.mjs'
 import { authSecrets } from './authSecrets.mjs'
-import { pickTimer, isPosInt, isTimerMs, isChunkBytes, snapKeys, safeTrace, TIMER_MAX } from './_util.mjs'
+import { pickTimer, isPosInt, isTimerMs, isChunkBytes, snapKeys, muteThen, safeTrace, TIMER_MAX } from './_util.mjs'
 
 
 //兩端會期層共用之內部工具(不對外匯出): 事件隔離與通報、診斷、進度包裝、違規計數、外送(含release與逾時之處置)、計時器
@@ -74,7 +74,8 @@ function createKit(o, side) {
     if (!isPlainObj(o)) {
         throw new Error('invalid o: must be a plain object')
     }
-    let r = snapKeys(o, ['po', 'wo', 'diag', 'trace', 'timer'])
+    let bad = [] //讀取拋錯之鍵: 選用之diag、trace、timer屬給了而無效(只看值會與未給混同), 拋既有之錯誤
+    let r = snapKeys(o, ['po', 'wo', 'diag', 'trace', 'timer'], bad)
     if (!chkPo(r.po, side)) {
         throw new Error(`invalid o.po: must be the result of readSessionOpt(rd, '${side}')`)
     }
@@ -88,15 +89,16 @@ function createKit(o, side) {
     if (wo === null || typeof wo !== 'object' || typeof wo.emit !== 'function' || typeof wo.on !== 'function' || typeof wo.listenerCount !== 'function') {
         throw new Error('invalid o.wo: must be an evem instance')
     }
+    let given = (k) => bad.includes(k) || (r[k] !== undefined && r[k] !== null)
     let diag = r.diag
-    if (diag === undefined || diag === null) {
+    if (!given('diag')) {
         diag = getDiag({ logDetail: po.logDetail, funLog: po.funLog }, { safeKeys: ['apiType', 'code', 'count'] })
     }
     else if (typeof diag !== 'function') {
         throw new Error('invalid o.diag: must be a function')
     }
     let trace = null
-    if (r.trace === undefined || r.trace === null) {
+    if (!given('trace')) {
         trace = getTrace({ onTrace: po.onTrace })
     }
     else if (typeof r.trace === 'function') {
@@ -105,7 +107,7 @@ function createKit(o, side) {
     else {
         throw new Error('invalid o.trace: must be a function')
     }
-    if (r.timer !== undefined && r.timer !== null && pickTimer(r.timer) !== r.timer) {
+    if (given('timer') && pickTimer(r.timer) !== r.timer) {
         throw new Error('invalid o.timer: must have setTimeout and clearTimeout functions')
     }
     let timer = pickTimer(r.timer)
@@ -218,18 +220,11 @@ function createKit(o, side) {
         let rel = null
         try {
             if (typeof v.release === 'function') {
-                rel = () => {
-                    let r = v.release()
-                    if (r && typeof r.then === 'function') {
-                        r.then(null, () => {}) //非同步release被拒絕者隔離
-                    }
-                }
-            }
-            if (typeof v.then === 'function') {
-                v.then(null, () => {})
+                rel = () => muteThen(v.release()) //非同步release被拒絕者隔離
             }
         }
         catch (err) {}
+        muteThen(v)
         return rel
     }
 
@@ -238,15 +233,17 @@ function createKit(o, side) {
      *
      * 控制物件先交給x.register(h)登記(呼叫端之登記簿: 名額、取消對象、連線結束時之取消清單), 登記後才送出第一片:
      * 送第一片時(conn.sendChunk、trace)同步重入者所見之登記簿已含該外送(不超過名額、取消與結束連線取消得到), 呼叫端不必於送出後補查補取消
+     * 落定當下即同步呼叫x.unregister(h)自登記簿移除: 登記簿只含未落定者, 同步獲ack後隨即再送者不被已落定者占去名額
      *
      * ack逾時(promise以'timeout'拒絕)者, 於呼叫端之落定處理器之後(微任務)再呼叫x.onTimeout(使該呼叫先以'timeout'落定, 再處置連線)
      *
-     * @param {Object} x 輸入{ conn, alive, id, bytes, chunkBytes, onAck, onTimeout, register }
+     * @param {Object} x 輸入{ conn, alive, id, bytes, chunkBytes, onAck, onTimeout, register, unregister }
      * @returns {Object} 回傳{ promise, cancel(code), isSettled() }
      */
     function startSend(x) {
         let rels = []
         let settled = false
+        let ctl = null
         let h = prepareSend({
             id: x.id,
             bytes: x.bytes,
@@ -278,6 +275,10 @@ function createKit(o, side) {
             onAck: x.onAck,
             timer,
             trace,
+        }, () => {
+            if (typeof x.unregister === 'function') {
+                x.unregister(ctl)
+            }
         })
         let fin = (code) => {
             settled = true
@@ -293,7 +294,7 @@ function createKit(o, side) {
             }
         }
         h.promise.then(() => fin(null), fin)
-        let ctl = { promise: h.promise, cancel: h.cancel, isSettled: h.isSettled }
+        ctl = { promise: h.promise, cancel: h.cancel, isSettled: h.isSettled }
         if (typeof x.register === 'function') {
             x.register(ctl) //先登記
         }
@@ -324,18 +325,17 @@ function createKit(o, side) {
         catch (err) {}
     }
 
-    //sendControl, 呼叫conn.sendControl(obj); 拋錯與拒絕不外洩; 同步拋錯者回傳false(控制訊息未送出), 其餘true
+    //sendControl, 呼叫conn.sendControl(obj); 拋錯與拒絕不外洩; 其本身同步拋錯者回傳false(控制訊息未送出), 其餘true(回傳值之讀取拋錯不算未送出)
     function sendControl(conn, obj) {
+        let v
         try {
-            let v = conn.sendControl(obj)
-            if (v && typeof v.catch === 'function') {
-                v.catch(() => {})
-            }
-            return true
+            v = conn.sendControl(obj)
         }
         catch (err) {
             return false
         }
+        muteThen(v)
+        return true
     }
 
     //setT, clearT, 一律經注入之計時器

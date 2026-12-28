@@ -11,7 +11,7 @@ let MB = 1024 * KB
  * 讀取兩端共用之會期opt(單一讀取處; 轉接層以同一個rd另讀其傳輸專屬之鍵, 不得再讀本函數已讀之鍵)
  *
  * rd須為wsemi getOptReader所建之讀取器(同一份opt只建一個, 使每鍵只讀一次); 不改寫呼叫端之opt
- * 已移除之鍵最先讀並即拋(先於其他任何鍵): strSplitLength(兩端)給了值(非undefined、null)者拋invalid opt.strSplitLength: removed, use opt.chunkBytes; token(客戶端)給了值者拋invalid opt.token: removed, use opt.getToken
+ * 已移除之鍵最先讀並即拋(先於其他任何鍵): strSplitLength(兩端)給了值(非undefined、null; 讀取拋錯屬給了值)者拋invalid opt.strSplitLength: removed, use opt.chunkBytes; token(客戶端)給了值者拋invalid opt.token: removed, use opt.getToken
  * 其餘鍵給了而無效時取預設(opt.debug為true時警告, 不含值); verifyConn給了而非可用回呼(含讀取拋錯)者全部拒絕並於errs收一則訊息
  * 身分驗證責任: 本套件不驗證權杖, 只把authorization交給verifyConn(伺服端; 未給全放行, 嚴格回true才放行); 使用方須自行完整驗證(權杖有效、使用者存在且啟用、部署方授權)
  *
@@ -35,16 +35,12 @@ function readSessionOpt(rd, side) {
     }
     let isServer = side === 'server'
 
-    //已移除之鍵(V6): undefined、null通過, 其他值同步throw
-    let v1 = rd.read('strSplitLength')
-    if (v1 !== undefined && v1 !== null) {
+    //已移除之鍵(V6): undefined、null通過, 其他值(含讀取拋錯: 有此鍵而讀不出)同步throw
+    if (rd.status('strSplitLength') !== 'absent') {
         throw new Error('invalid opt.strSplitLength: removed, use opt.chunkBytes')
     }
-    if (!isServer) {
-        let v2 = rd.read('token')
-        if (v2 !== undefined && v2 !== null) {
-            throw new Error('invalid opt.token: removed, use opt.getToken')
-        }
+    if (!isServer && rd.status('token') !== 'absent') {
+        throw new Error('invalid opt.token: removed, use opt.getToken')
     }
 
     let po = {}
