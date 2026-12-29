@@ -32,13 +32,13 @@
 
 ## 三、已知缺口與待辦
 
-- 低階入口(`splitBytes`、`maxChunks`、`sendChunks`、`createAssembler`)之數值參數只收原始number(不收數字字串);`createAssembler`之`maxPendingBytesTotal`給了而無效者為不限(經`readSessionOpt`之路徑恆有限)。兩者已寫入JSDoc與README,待主控確認是否改依「數字字串一律轉換」。
+- 低階入口(`splitBytes`、`maxChunks`、`sendChunks`、`createAssembler`)之數值參數只收原始number(不收數字字串);`createAssembler`之`maxPendingBytesTotal`給了而無效者為不限(經`readSessionOpt`之路徑恆有限)。兩者已寫入JSDoc與README;主控2026-12-29裁定維持(供轉接層以`readSessionOpt`所得之值呼叫,不直接收使用者輸入)。
 - `ss.pushTo`對非字串之`clientId`以`'disconnected'`落定(詞彙表不另增參數無效詞)。
 - `execute`、`push`之權杖與前次取得者不同時須重新編碼一次(R-CR-25):`getToken`每次回傳不同權杖而資料甚大者,編碼耗時與記憶體高點約為二至五倍(依資料形狀);權杖不變者無此成本。
 - 約10秒之大陣列案(`unit-envelope`,`this.timeout(120000)`);序列執行(`--no-parallel`)整套約20～50秒(視機器負載),變異檢查類工具以序列跑時須放寬單一變異之時限(如`--timeout-min`)。
-- 待主控裁示且已先依保守者實作之項目:伺服端停止之詞彙(`'disconnected by server'`)、客戶端hello逾時為永久關閉、對端`chunkBytes`下限16384、握手被拒不再重試、逐則授權(握手之授權不保存)、轉接層偵測之畸形控制框是否計入違規上限;細目見規則帳本〈三、設計決定〉。
-- 送某連線之伺服端hello期間,因他連線之變動已發過`connChange`,而該連線其後送出失敗或結束者,仍再發一次`connChange`(清單不含該連線,內容與前一次相同);改為不發會使事件變少,待裁示(規則帳本〈四、刻意不做〉).
-- 手組`po`(不經`readSessionOpt`)之`tokenType`仍只檢型別(`_kit.chkPo`);是否收嚴待裁示。此項與其他刻意不做者見規則帳本〈四、刻意不做〉。
+- 已依保守者實作、主控2026-12-29裁定維持之項目:伺服端停止之詞彙(`'disconnected by server'`)、客戶端hello逾時為永久關閉、對端`chunkBytes`下限16384、握手被拒不再重試、逐則授權(握手之授權不保存)、轉接層偵測之畸形控制框是否計入違規上限;細目見規則帳本〈三、設計決定〉。
+- 送某連線之伺服端hello期間,因他連線之變動已發過`connChange`,而該連線其後送出失敗或結束者,仍再發一次`connChange`(清單不含該連線,內容與前一次相同);改為不發會使事件變少,主控2026-12-29裁定維持(規則帳本〈四、刻意不做〉).
+- 手組`po`(不經`readSessionOpt`)之`tokenType`仍只檢型別(`_kit.chkPo`),主控2026-12-29裁定維持。此項與其他刻意不做者見規則帳本〈四、刻意不做〉。
 - 已知限制(README已載):封套解析後之巢狀深度無上限(只受`maxMessageBytes`約束),監聽者遞迴走訪須自行設限;`getToken`自己拋出之錯誤若在訊息內帶新權杖,核心無法遮罩。
 
 ## 四、最近一次驗證(2026-12-29,修正輪cc1835)

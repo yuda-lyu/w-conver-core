@@ -394,6 +394,9 @@ function createClientSession(o) {
                     emitError(ERR.INVALID_SIGNAL)
                     return
                 }
+                if (done) {
+                    return //addEventListener內同步關閉或中止者已落定, 不進入等候(尚未收到hello時, 其等候者於關閉後無人移除)
+                }
             }
 
             //drive, 等hello → 取權杖(每呼叫只取一次) → 權杖與編碼時不同者換掉 → 送出; 等候期間連線中斷者續等下一次連線之hello(排隊政策)

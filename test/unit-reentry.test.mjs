@@ -686,6 +686,24 @@ describe('unit-reentry', function() {
             assert.deepStrictEqual(ss.connIds(), [])
         })
 
+        for (let [name, call] of [['pushAll', (ss, v) => ss.pushAll(v)], ['pushTo', (ss, v) => ss.pushTo(ss.connIds()[0], v)]]) {
+
+            it(`伺服端: ${name}之資料於編碼期間(toJSON)同步stopSessions, 以disconnected拒絕且不送出`, async() => {
+                let { ss } = mkServer()
+                let fc = createFakeConn()
+                ss.attach(fc.conn, { verified: true })
+                assert.strictEqual(ss.connIds().length, 1)
+                let r = await out(call(ss, {
+                    toJSON: () => {
+                        ss.stopSessions()
+                        return 1
+                    },
+                }))
+                assert.deepStrictEqual(r, { ok: false, v: 'disconnected' })
+                assert.strictEqual(fc.sent.length, 0)
+            })
+        }
+
         it('伺服端: 停止後與連線結束後無作用', async() => {
             let { ss, tr } = mkServer()
             let fc = createFakeConn()

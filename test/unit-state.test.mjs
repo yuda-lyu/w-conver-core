@@ -238,6 +238,47 @@ describe('unit-state', function() {
             })
         }
 
+        for (let [name, act, v] of [
+            ['cs.close()', (cs) => cs.close(), 'closed'],
+            ['中止', (cs, ac, orig) => {
+                orig()
+                ac.abort('stop')
+            }, 'stop'],
+        ]) {
+
+            it(`尚未連線時, signal之addEventListener內同步${name}: 落定且不殘留等待hello之函數`, async() => {
+                let m = mkClient()
+                let ac = new AbortController()
+                let add0 = ac.signal.addEventListener.bind(ac.signal)
+                ac.signal.addEventListener = (type, fn, o) => act(m.cs, ac, () => add0(type, fn, o))
+                //以Set之add取得等待登記之函數(會期不對外提供其內部登記)
+                let kp = []
+                let add = Set.prototype.add
+                Set.prototype.add = function(x) { // eslint-disable-line no-extend-native
+                    if (typeof x === 'function') {
+                        kp.push([this, x])
+                    }
+                    return Reflect.apply(add, this, [x])
+                }
+                let count = () => kp.filter(([s, x]) => s.has(x)).length
+                try {
+                    let ctrl = track(m.cs.execute('f', 1)) //對照: 一般之呼叫於連線前確有登記
+                    assert.ok(count() > 0, '對照應有登記')
+                    if (name === '中止') {
+                        assert.equal(ctrl.state === 'rejected', false)
+                    }
+                    let n0 = count()
+                    let st = track(m.cs.execute('f', 1, null, { signal: ac.signal }))
+                    await idle()
+                    assert.deepEqual(st, { state: 'rejected', v })
+                    assert.equal(count(), name === '中止' ? n0 : 0)
+                }
+                finally {
+                    Set.prototype.add = add // eslint-disable-line no-extend-native
+                }
+            })
+        }
+
         it('signal之addEventListener內同步cs.close(): 以closed落定, 不殘留計時器', async() => {
             let t = opened()
             let { signal } = new AbortController()

@@ -358,12 +358,13 @@ function createServerSession(o) {
         let rs = pm.resolve
         let rj = pm.reject
         let settled = false
-        let enc = null //呼叫當下所得之編碼
+        let encOk = null //pm.resolve呼叫當下所得之編碼, 只用於成功之回覆: isThen與rs各讀一次v.then, 兩次不同者(取值器)pm可能以拒絕落定, 其時不得送出成功
+        let encErr = null //pm.reject呼叫當下所得之編碼
         pm.resolve = (v) => {
             if (!settled) {
                 settled = true
                 if (!gone(st, rec) && !isThen(v)) {
-                    enc = resOk(v)
+                    encOk = resOk(v)
                 }
                 rs(v)
             }
@@ -372,14 +373,14 @@ function createServerSession(o) {
             if (!settled) {
                 settled = true
                 if (!gone(st, rec)) {
-                    enc = resErr(toRejectValue(v, env.authorization))
+                    encErr = resErr(toRejectValue(v, env.authorization))
                 }
                 rj(v)
             }
         }
         pm.then(
-            (output) => reply(st, id, rec, () => enc || resOk(output)),
-            (v) => reply(st, id, rec, () => enc || resErr(toRejectValue(v, env.authorization)))
+            (output) => reply(st, id, rec, () => encOk || resOk(output)),
+            (v) => reply(st, id, rec, () => encErr || resErr(toRejectValue(v, env.authorization)))
         )
         let ctx = Object.freeze({ clientId: st.id, address: st.address })
         let failed = 0
@@ -750,6 +751,9 @@ function createServerSession(o) {
         let e = encodePush(data, 'broadcast')
         if (e.err) {
             return Promise.reject(e.err)
+        }
+        if (stopping) {
+            return Promise.reject(ERR.DISCONNECTED) //編碼時執行使用端之toJSON與取值器, 其內可能已停止會期
         }
         let sts = [...states.values()].filter((st) => st.alive && st.ready)
         let total = sts.length

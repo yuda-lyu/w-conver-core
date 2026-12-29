@@ -290,6 +290,22 @@ describe('unit-snapshot', function() {
             assert.deepEqual(envOf(b.fc), { t: 'res', id: 'r1', state: 'error', msg: 'no' })
         })
 
+        it('pm.resolve(物件)之then兩次讀取結果不同而使pm以拒絕落定者: 回覆錯誤而非成功', async() => {
+            let n = 0
+            let { fc } = await reqOf((pm) => pm.resolve(Object.defineProperty({ a: 1 }, 'then', {
+                get: () => {
+                    n += 1
+                    if (n > 1) {
+                        throw 'boom' // eslint-disable-line no-throw-literal
+                    }
+                },
+            })))
+            await idle()
+            assert.equal(n, 2)
+            assert.equal(fc.sent.length, 1)
+            assert.deepEqual(envOf(fc), { t: 'res', id: 'r1', state: 'error', msg: 'boom' })
+        })
+
         it('pm.resolve(帶then之函數)同Promise: 以其落定值回覆', async() => {
             let { fc } = await reqOf((pm) => pm.resolve(Object.assign(() => {}, { then: (res) => res({ a: 1 }) })))
             await idle()

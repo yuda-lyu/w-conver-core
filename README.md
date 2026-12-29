@@ -280,5 +280,12 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 | 送出某連線之伺服端hello期間, 他連線加入或結束所發之`connChange` | `ids`已含該連線, 即使其hello其後送出失敗 | `ids`不含該連線; 其hello送出後, 由其自己之`connChange`列入。發出之次數與順序不變(其hello送出失敗者, 結束時仍再發一次) | 通常不必改; 以`ids`為準者照舊 |
 | 未給`verifyConn`之`ss.checkConn(inp)` | 仍讀取`inp`之各欄位, 讀取拋錯者resolve `false` | 不讀取, 輸入為一般物件且未停止者resolve `true` | 不必改 |
 
+- 晚於1.0.13之版本(線上格式不變, 與先前版本互通):
+
+| 項目 | 改前 | 改後 | 使用端該怎麼改 |
+| --- | --- | --- | --- |
+| `ss.pushAll(data)`之`data`於編碼時(其`toJSON`或取值器內)呼叫`ss.stopSessions()` | resolve `{ total: 0, ok: 0, failed: 0 }` | reject `'disconnected'`(同`ss.pushTo`) | 不必改 |
+| `pm.resolve(v)`之`v.then`為取值器, 且其讀取於第二次拋錯 | 回覆成功 | 以該錯誤回覆失敗 | 不必改 |
+
 ## Documentation
 [JSDoc](https://yuda-lyu.github.io/w-conver-core/docs/)

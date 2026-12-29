@@ -133,7 +133,7 @@
 - 測試:`test/unit-reentry.test.mjs`(〈G6〉:伺服端`pushTo`於`send-chunk`與`conn.sendChunk`內重入(`maxInflightPerConn: 1`時第二則`'server busy'`)、`pushAll`重入、回覆於第一片即取消、名額交棒、`sendChunk`內同步結束連線後`timer.pending()`為0〔伺服端`pushTo`、回覆;客戶端`execute`之`cs.close()`、`signal`中止、`cancel`〕); `test/unit-chunks.test.mjs`(`sendChunks`行為不變); `test/unit-state.test.mjs`(落定當下移除).
 
 ### R-CR-25 使用端之資料於呼叫當下編碼
-- 規則:使用端交來之資料一律於該函數呼叫之同步流程內編碼,返回後改動原物件不影響送出之內容,不可序列化者當下拒收.站點全集5處:客戶端`call`(`execute`、`push`);伺服端`pushAll`、`pushTo`(皆經`encodePush`);`dispatchExecute`之`pm.resolve`與`pm.reject`(`pm.resolve`給thenable者於其落定時編碼).編碼時執行使用端之取值器與`toJSON`,其內可同步重入,故編碼後以現行狀態重查(客戶端`refused()`、伺服端回覆`gone(st, rec)`、推送於`sendOf`登記時查`st.alive`)才送出.
+- 規則:使用端交來之資料一律於該函數呼叫之同步流程內編碼,返回後改動原物件不影響送出之內容,不可序列化者當下拒收.站點全集5處:客戶端`call`(`execute`、`push`);伺服端`pushAll`、`pushTo`(皆經`encodePush`);`dispatchExecute`之`pm.resolve`與`pm.reject`(`pm.resolve`給thenable者於其落定時編碼).編碼時執行使用端之取值器與`toJSON`,其內可同步重入,故編碼後以現行狀態重查(客戶端`refused()`、伺服端回覆`gone(st, rec)`、推送於`sendOf`登記時查`st.alive`,`pushAll`另於編碼後重查`stopping`)才送出.`pm.resolve`當下所得之編碼只用於成功之回覆,`pm.reject`者只用於失敗之回覆(兩者不共用:`v.then`為取值器者,`isThen`與Promise自身各讀一次而結果可能不同).
 - 權杖:仍於送出前才取得(每呼叫一次);`call`先以`lastAuth`編碼,取得者不同時以`withAuthorization`換掉(`authorization`為封套之最末鍵,結果與直接編碼者逐位元組相同;內部函數,不自入口匯出).排隊期間只保留編碼後之位元組,不保留原物件.
 - 盤點:`git grep --untracked -nE "encodeEnvelope\(|withAuthorization\(|encodeRes\(" -- src`.
 - 測試:`test/unit-snapshot.test.mjs`.
@@ -166,5 +166,5 @@
 | 逐則取權杖失敗後之終態 | `execute`、`push`取權杖失敗不設終態原因 | 該失敗只影響該則呼叫,連線仍有效(同上裁定),R-CR-12 |
 | 重疊取權杖之`lastAuth` | 不以序號限制`lastAuth`(較舊之`getToken`晚到成功者仍覆寫) | `lastAuth`之定義為最近一次**取得**者,只用於診斷遮罩與預先編碼;送出之權杖為各呼叫自己取得者,不同即重新編碼(R-CR-25),診斷另併該呼叫自己之權杖(R-CR-08) |
 | 連線變動時走訪全部連線 | `announce`、`connIds`不改為增量維護 | 每次連線變動一次而非每片一次;2,000條連線同時建立實測共約15 ms、全部結束約15 ms |
-| 送hello期間已公告過者之再公告 | 本連線送hello期間因他連線之變動已發過`connChange`,其後送出失敗或結束者仍再發一次(清單不含它,故與前一次之內容相同) | 改為不發會使既有事件變少(列舉之124種情形中36種),2026-12-29 主控裁定次數與順序不變;是否改為不發待裁示 |
+| 送hello期間已公告過者之再公告 | 本連線送hello期間因他連線之變動已發過`connChange`,其後送出失敗或結束者仍再發一次(清單不含它,故與前一次之內容相同) | 改為不發會使既有事件變少(列舉之124種情形中36種),2026-12-29 主控裁定次數與順序不變,維持再發 |
 | 多監聽者之巢狀順序 | 監聽者內同步觸發同名事件時,其後之監聽者先收到內層之事件 | 同步事件發射器之通性;核心之狀態已於發事件前改妥,使用端以事件之值(如`connChange`之`ids`)為準即可 |
