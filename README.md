@@ -285,7 +285,14 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 | 項目 | 改前 | 改後 | 使用端該怎麼改 |
 | --- | --- | --- | --- |
 | `ss.pushAll(data)`之`data`於編碼時(其`toJSON`或取值器內)呼叫`ss.stopSessions()` | resolve `{ total: 0, ok: 0, failed: 0 }` | reject `'disconnected'`(同`ss.pushTo`) | 不必改 |
-| `pm.resolve(v)`之`v.then`為取值器, 且其讀取於第二次拋錯 | 回覆成功 | 以該錯誤回覆失敗 | 不必改 |
+| `pm.resolve(v)`之`v.then`為取值器, 且其讀取於第二次拋錯 | 回覆成功 | 以該錯誤回覆失敗(晚於1.0.14之版本另改, 見下表) | 不必改 |
+
+- 晚於1.0.14之版本(線上格式不變, 與先前版本互通):
+
+| 項目 | 改前 | 改後 | 使用端該怎麼改 |
+| --- | --- | --- | --- |
+| `pm.resolve(v)`之`v.then`為取值器, 且每次讀取之結果不同 | 讀取兩次, 回覆可能不是呼叫當下之內容 | 只依第一次讀取回覆: 為函數者回覆其落定值, 拋錯者以該錯誤回覆失敗, 其餘回覆呼叫當下之`v` | 不必改 |
+| `ss.pushAll(data)`、`ss.pushTo(clientId, data)`之`data`於編碼時停止會期(`pushTo`另含結束該連線), 而`data`又不可序列化或過大 | reject該資料之錯誤, 不可序列化者並發`error`事件 | reject`'disconnected'`, 不發`error`事件 | 不必改 |
 
 ## Documentation
 [JSDoc](https://yuda-lyu.github.io/w-conver-core/docs/)

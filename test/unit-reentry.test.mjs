@@ -704,6 +704,35 @@ describe('unit-reentry', function() {
             })
         }
 
+        for (let [name, call] of [['pushAll', (ss, v) => ss.pushAll(v)], ['pushTo', (ss, v) => ss.pushTo(ss.connIds()[0], v)]]) {
+            for (let how of ['stopSessions', 'onClose']) {
+                if (name === 'pushAll' && how === 'onClose') {
+                    continue //對全部連線之推送不因一條連線結束而拒絕
+                }
+
+                it(`伺服端: ${name}之資料於編碼期間${how}而資料又不可序列化或過大者, 以disconnected拒絕, 不發error; 未結束者仍為資料之錯誤`, async() => {
+                    for (let [bad, code] of [[1n, 'invalid output: must be serializable'], ['x'.repeat(3000000), 'message too large']]) {
+                        for (let end of [true, false]) {
+                            let { ss, ev } = mkServer({ opt: { maxMessageBytes: 2097152 } })
+                            let fc = createFakeConn()
+                            let hnd = ss.attach(fc.conn, { verified: true })
+                            let r = await out(call(ss, {
+                                get a() {
+                                    if (end) {
+                                        how === 'onClose' ? hnd.onClose() : ss.stopSessions()
+                                    }
+                                    return bad
+                                },
+                            }))
+                            assert.deepStrictEqual(r, { ok: false, v: end ? 'disconnected' : code }, code)
+                            assert.deepStrictEqual(ev.filter((x) => x[0] === 'error').map((x) => x[1]), !end && typeof bad === 'bigint' ? [code] : [], code)
+                            assert.strictEqual(fc.sent.length, 0)
+                        }
+                    }
+                })
+            }
+        }
+
         it('伺服端: 停止後與連線結束後無作用', async() => {
             let { ss, tr } = mkServer()
             let fc = createFakeConn()

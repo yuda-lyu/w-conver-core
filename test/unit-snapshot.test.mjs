@@ -290,20 +290,93 @@ describe('unit-snapshot', function() {
             assert.deepEqual(envOf(b.fc), { t: 'res', id: 'r1', state: 'error', msg: 'no' })
         })
 
-        it('pm.resolve(物件)之then兩次讀取結果不同而使pm以拒絕落定者: 回覆錯誤而非成功', async() => {
+        it('pm.resolve(物件)之then每次讀取結果不同者: 只依第一次讀取回覆恰一次, 內容為呼叫當下者', async() => {
+            //reads: 依序為各次讀取之結果(字串'throw'為拋錯), 第三次起同第二次
+            let mkv = (reads) => {
+                let n = 0
+                let o = { a: 1 }
+                return Object.defineProperty(o, 'then', {
+                    get: () => {
+                        let r = reads[Math.min(n, reads.length - 1)]
+                        n += 1
+                        if (r === 'throw') {
+                            throw 'boom' // eslint-disable-line no-throw-literal
+                        }
+                        return r
+                    },
+                })
+            }
+            let ok = { t: 'res', id: 'r1', state: 'success', output: { a: 1 } }
+            let bad = { t: 'res', id: 'r1', state: 'error', msg: 'boom' }
+            let th = (res) => res({ b: 1 })
+            let never = () => {}
+            for (let [name, reads, exp] of [
+                ['非函數 → 拋錯', [undefined, 'throw'], ok],
+                ['非函數 → 函數', [undefined, th], ok],
+                ['非函數 → 永不落定之函數', [1, never], ok],
+                ['函數 → 非函數', [th, undefined], { ...ok, output: { b: 1 } }],
+                ['函數 → 拋錯', [th, 'throw'], { ...ok, output: { b: 1 } }],
+                ['拋錯 → 非函數', ['throw', undefined], bad],
+                ['拋錯 → 函數', ['throw', th], bad],
+            ]) {
+                let { fc, m } = await reqOf((pm) => {
+                    let v = mkv(reads)
+                    pm.resolve(v)
+                    v.a = 2
+                })
+                await idle()
+                await idle()
+                assert.equal(fc.sent.length, 1, name)
+                assert.deepEqual(envOf(fc), exp, name)
+                assert.deepEqual(m.ev.filter((x) => x[0] === 'error'), [], name)
+            }
+        })
+
+        it('pm.resolve(thenable)之then以該物件為this呼叫, 其內拋錯者以該錯誤回覆; 監聽者等候pm者仍得其值', async() => {
+            let self = null
+            let v = {
+                then(res) {
+                    self = this
+                    res('x')
+                },
+            }
+            let got = null
+            let a = await reqOf(async(pm) => {
+                pm.resolve(v)
+                got = await pm
+            })
+            await idle()
+            assert.ok(self === v)
+            assert.equal(got, 'x')
+            assert.deepEqual(envOf(a.fc), { t: 'res', id: 'r1', state: 'success', output: 'x' })
+            let b = await reqOf((pm) => pm.resolve({
+                then: () => {
+                    throw 'boom' // eslint-disable-line no-throw-literal
+                },
+            }))
+            await idle()
+            assert.deepEqual(envOf(b.fc), { t: 'res', id: 'r1', state: 'error', msg: 'boom' })
+        })
+
+        it('重複落定者以第一次為準: 其後之pm.resolve、pm.reject不讀取、不編碼', async() => {
             let n = 0
-            let { fc } = await reqOf((pm) => pm.resolve(Object.defineProperty({ a: 1 }, 'then', {
+            let v = Object.defineProperty({}, 'then', {
                 get: () => {
                     n += 1
-                    if (n > 1) {
-                        throw 'boom' // eslint-disable-line no-throw-literal
-                    }
                 },
-            })))
-            await idle()
-            assert.equal(n, 2)
-            assert.equal(fc.sent.length, 1)
-            assert.deepEqual(envOf(fc), { t: 'res', id: 'r1', state: 'error', msg: 'boom' })
+            })
+            for (let [first, exp] of [
+                [(pm) => pm.resolve('a'), { t: 'res', id: 'r1', state: 'success', output: 'a' }],
+                [(pm) => pm.reject('a'), { t: 'res', id: 'r1', state: 'error', msg: 'a' }],
+            ]) {
+                let { fc } = await reqOf((pm) => {
+                    first(pm)
+                    pm.resolve(v)
+                    pm.reject('b')
+                })
+                assert.deepEqual([fc.sent.length, envOf(fc)], [1, exp])
+            }
+            assert.equal(n, 0)
         })
 
         it('pm.resolve(帶then之函數)同Promise: 以其落定值回覆', async() => {
@@ -338,22 +411,24 @@ describe('unit-snapshot', function() {
             assert.equal(envOf(fc).state, 'error')
         })
 
-        it('pm.resolve於請求已取消後: 不編碼輸出、不發error, 該回覆丟棄', async() => {
-            let n = 0
-            let { fc, m } = await reqOf((pm, _, h) => {
-                feed(h.onChunk, { t: 'cancel', id: 'r1' })
-                pm.resolve({
-                    toJSON: () => {
-                        n += 1
-                        return 1n
-                    }
+        for (let key of ['resolve', 'reject']) {
+            it(`pm.${key}於請求已取消後: 不編碼輸出、不發error, 該回覆丟棄`, async() => {
+                let n = 0
+                let { fc, m } = await reqOf((pm, _, h) => {
+                    feed(h.onChunk, { t: 'cancel', id: 'r1' })
+                    pm[key]({
+                        toJSON: () => {
+                            n += 1
+                            return 1n
+                        }
+                    })
                 })
+                assert.equal(fc.sent.length, 0)
+                assert.equal(n, 0)
+                assert.deepEqual(m.ev.filter((e) => e[0] === 'error'), [])
+                assert.equal(m.tr.filter((x) => x.type === 'reply-dropped').length, 1)
             })
-            assert.equal(fc.sent.length, 0)
-            assert.equal(n, 0)
-            assert.deepEqual(m.ev.filter((e) => e[0] === 'error'), [])
-            assert.equal(m.tr.filter((x) => x.type === 'reply-dropped').length, 1)
-        })
+        }
 
         it('輸出不可序列化: 只發一則error並回覆invalid output; error監聽者內同步結束連線者不送出, reply-dropped恰一次', async() => {
             let a = await reqOf((pm) => pm.resolve(1n))

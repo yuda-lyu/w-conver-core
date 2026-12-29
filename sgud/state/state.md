@@ -41,7 +41,14 @@
 - 手組`po`(不經`readSessionOpt`)之`tokenType`仍只檢型別(`_kit.chkPo`),主控2026-12-29裁定維持。此項與其他刻意不做者見規則帳本〈四、刻意不做〉。
 - 已知限制(README已載):封套解析後之巢狀深度無上限(只受`maxMessageBytes`約束),監聽者遞迴走訪須自行設限;`getToken`自己拋出之錯誤若在訊息內帶新權杖,核心無法遮罩。
 
-## 四、最近一次驗證(2026-12-29,修正輪cc1835)
+## 四、最近一次驗證(2026-12-29,1.0.14之後)
+
+- 全套`npm test`:1222 passing、0 failing.
+- 改動(R-CR-25):`pm.resolve(v)`之`v.then`只讀一次而回覆只依該次;推送於編碼時停止會期或結束該連線者一律`'disconnected'`,先於資料之錯誤且不發`error`事件.
+- 新增4案、改寫2案;12種植入錯誤全數轉紅(另1種為無作用之條件,已自程式移除).
+- 下游以本版之核心跑其測試:`w-conver-ws` 336案、`w-conver-socketio` 169案、`w-runq-ws` 145案,皆全過;`w-conver-ws-client-webworker`未跑.
+
+### 前一次(修正輪cc1835)
 
 - 全套`npm test`:1211 passing、0 failing;行為表95/95.
 - 本輪改動:重疊呼叫`cs.getAuthorization()`以最近一次之結果為準;未給`verifyConn`者`checkConn`不讀輸入;`connChange`之清單只含hello已送出者;廣播進度改為增量累加;README補`conn.close`之原因並加守門測試.
