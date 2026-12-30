@@ -30,7 +30,7 @@ import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
  * 全部計時器(hello逾時、閒置逾時、ack逾時、組裝逾時)經o.timer(未給用全域計時器), 其觸發皆可由trace觀察; 落定或關閉後不殘留計時器
  * 監聽者、getToken、cbProgress、onTrace、funLog與conn之成員拋錯或回傳被拒絕之Promise時皆被隔離, 不會成為uncaughtException或unhandled rejection
  *
- * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(客戶端之scope只有'conn'; 'total'、'inflight'與'sends'僅伺服端)、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'execute-timeout': { id }
+ * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(客戶端之scope只有'conn'; 'total'、'inflight'與'sends'僅伺服端)、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'token-late': {}、'execute-timeout': { id }
  *
  * @memberof WConvercr
  * @param {Object} o 輸入設定物件
@@ -473,11 +473,11 @@ function createClientSession(o) {
 
     /**
      * 取得authorization字串(`${tokenType} ${token}`): 呼叫po.getToken, 其回傳非字串者以空字串組之
-     * 失敗時本函數不關閉會期(由轉接層決定重試或cs.shutdown), 惟其後(含error監聽者內)之關閉以'getToken failed'為終態原因, 直到再次呼叫本函數; 重疊呼叫者以最近一次之結果為準, 較舊者晚到之失敗照發error並reject而不影響終態原因
+     * 失敗時本函數不關閉會期(由轉接層決定重試或cs.shutdown), 惟其後(含error監聽者內)之關閉以'getToken failed'為終態原因, 直到再次呼叫本函數; 重疊呼叫者以最近一次之結果為準; 較舊者晚到之失敗, 與會期永久關閉後才到之失敗, 只reject並發trace('token-late'), 不發error亦不影響終態原因
      *
      * @memberof WConvercr
      * @function getAuthorization
-     * @returns {Promise} 回傳Promise, resolve authorization字串; getToken拋錯或reject時發error('getToken failed')並reject'getToken failed'
+     * @returns {Promise} 回傳Promise, resolve authorization字串; getToken拋錯或reject時reject'getToken failed'並發error('getToken failed')(晚到者除外, 見上)
      */
     function getAuthorization() {
         authFailed = false
@@ -485,9 +485,13 @@ function createClientSession(o) {
         let seq = authSeq
         return readAuthorization().then((r) => {
             if (r.failed) {
-                if (seq === authSeq) {
-                    authFailed = true //先記下原因再通知
+                if (seq !== authSeq || closedCode !== null) { //已由較新之一次取代, 或會期已永久關閉: 不影響現行之握手與終態, 不以error通知
+                    if (trace) {
+                        trace('token-late', {})
+                    }
+                    return Promise.reject(ERR.GET_TOKEN_FAILED)
                 }
+                authFailed = true //先記下原因再通知
                 emitErrorAuth(ERR.GET_TOKEN_FAILED, () => r.err)
                 return Promise.reject(ERR.GET_TOKEN_FAILED)
             }

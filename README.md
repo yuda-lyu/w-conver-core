@@ -190,7 +190,7 @@ ss.stopSessions()
 | `ss.checkConn({ apiType, authorization, query, headers, address })` | `verifyConn`之唯一出口(核心對握手與逐則請求自用; 轉接層若自行於升級前驗證可呼叫, 此時以`attach(conn, { verified: true })`略過握手驗證): 嚴格`true`才放行, 拋錯、reject、停止中、`verifyConn`給了而無效或**輸入非一般物件者**(`null`、陣列、基本型別等)一律恆resolve `false`; 未給`verifyConn`而輸入為一般物件且未停止者resolve `true` |
 | `ss.emit(name, ...args)`、`cs.emit(name, ...args)` | 供轉接層發事件(逐一隔離監聽者); `name`須為非空字串, 否則同步拋錯 |
 | `cs.hello()` | 客戶端hello之內容`{ v, chunkBytes }`(不含`t`與`authorization`, 由轉接層加上) |
-| `cs.getAuthorization()` | 取權杖並組成`${tokenType} ${token}`; `getToken`拋錯或reject時發`error('getToken failed')`並reject `'getToken failed'`; 其後之`cs.shutdown`、`cs.close`(含於該`error`事件內呼叫者)以`'getToken failed'`為終態原因, 再次呼叫本函數時清除。重疊呼叫者以最近一次之結果為準: 較舊者晚到之失敗照發`error`並reject, 不影響終態原因。`cs.execute`、`cs.push`逐則取權杖之失敗不在此列: 只以`'getToken failed'`落定該呼叫並發`error`, 其後之`cs.shutdown(code)`、`cs.close()`仍以`code`、`'closed'`為終態原因 |
+| `cs.getAuthorization()` | 取權杖並組成`${tokenType} ${token}`; `getToken`拋錯或reject時發`error('getToken failed')`並reject `'getToken failed'`; 其後之`cs.shutdown`、`cs.close`(含於該`error`事件內呼叫者)以`'getToken failed'`為終態原因, 再次呼叫本函數時清除。重疊呼叫者以最近一次之結果為準: 較舊者晚到之失敗, 與會期永久關閉後才到之失敗, 只reject並發`trace`之`token-late`, 不發`error`, 不影響終態原因。`cs.execute`、`cs.push`逐則取權杖之失敗不在此列: 只以`'getToken failed'`落定該呼叫並發`error`, 其後之`cs.shutdown(code)`、`cs.close()`仍以`code`、`'closed'`為終態原因 |
 | `cs.onConnect(conn)`、`cs.onHello(h)`、`cs.onChunk(meta, bytes, ack)`、`cs.onPartialExpired(id)`、`cs.onViolation()` | 見上方呼叫順序; 同一連線重複之`cs.onHello`忽略(不重建組裝槽、不重發`connOpen`); `cs.onViolation`自`cs.onConnect`起生效; 先前之連線未通報中斷即再呼叫`cs.onConnect`者, 先前之連線視為中斷, 新連線就位後才發`connClose('disconnected')`(監聽者內呼叫`cs.close()`者關閉新連線) |
 | `cs.onDisconnect({ reason, code })` | 傳輸中斷(暫時): 在途呼叫以`code`落定, 等候hello者保留; **無現行連線(從未`cs.onConnect`、已被核心視為中斷、或已永久關閉)時為空操作**(不發`connClose`、不影響排隊中之呼叫), 轉接層於傳輸之關閉事件到來而不確定核心狀態時可放心呼叫; 永久關閉所發之`error`事件期間(連線尚未收尾)呼叫者, 直接完成永久關閉之收尾(`connClose`恰發一次, 原因為永久關閉之原因) |
 | `cs.onDenied()` | 握手被伺服端拒絕: 發`error('permission denied')`並永久關閉 |
@@ -203,6 +203,7 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 - 傳輸之建立、重連、心跳、逾時偵測與編碼(一片如何裝進傳輸之訊框)由轉接層決定; 本套件只規定`meta`、`bytes`與ack之內容。傳輸若無內建ack(如原生WebSocket), 轉接層須自行為每片加請求序號並回送ack。
 - 舊連線之遲到事件由轉接層丟棄: 用戶端之入站方法(`onHello`、`onChunk`、`onPartialExpired`、`onViolation`、`onDisconnect`)不辨識事件來自哪一條連線, 重連後舊連線之遲到`onDisconnect`會中斷新連線, 遲到之`onHello`會被當成新連線之hello; 轉接層須以連線物件或世代比對後才轉交。已無連線(已中斷或永久關閉)時遲到之片由核心靜默丟棄(不回ack、不計違規)。伺服端每條連線各有自己之處理器, 無此問題。
 - 握手期限: 核心於`ss.attach`(伺服端)與`cs.onConnect`(用戶端)起算`ackTimeoutMs`; 伺服端之期限涵蓋`verifyConn`(自`attach`起算至握手通過; `verifyConn`久不落定者逾時即結束該連線, 其遲到之結果以`verify-late`丟棄), 逾時以`terminate`(未提供則`close`)結束連線並發`error('protocol error')`; 用戶端逾時視同hello不合而永久關閉(以`close('protocol version mismatch')`)。傳輸若自連線建立起另有握手期限(含升級前之階段), 且逾時須能重連, 轉接層應自建一個**早於核心**之計時器(自建立傳輸起算, 時長不長於核心之期限)並於屆至時自行結束該傳輸、呼叫`h.onClose()`(伺服端)或`cs.onDisconnect(...)`(用戶端), 核心之計時器隨之清除, 排隊中之呼叫保留至下次連線(核心之用戶端計時器自`cs.onConnect`起算, 轉接層自建立傳輸起算, 故前者必較晚屆至)。
+- 傳輸於建立連線之前即自行完成連線驗證者(先`ss.checkConn(inp)`, 通過才`ss.attach(conn, { verified: true })`): 核心之計時自`ss.attach`起算, 不涵蓋`ss.checkConn`; `verifyConn`久不落定時`ss.checkConn`亦不落定。轉接層須自行計時(以`ackTimeoutMs`為宜), 逾時即拒絕該次連線, 其後才到之結果不使用。
 - `cs.onDisconnect`恆為暫時中斷: 在途之呼叫(已送出任一片者)以`code`落定(`'disconnected'`或`'disconnected by server'`, 其他值視為`'disconnected'`), 等候hello之呼叫保留至下次連線(各呼叫仍受自身`timeout`與`signal`約束)。永久關閉只有四條路徑: `cs.shutdown(code)`(含`cs.close()`)、`cs.onDenied()`、協定版本不合與累計3次協定違規; 多條路徑先後觸發時以首個原因為準(`error`事件之監聽者於通知中呼叫`cs.close()`不改寫已記下之原因)。
 - 對端關閉之原因與核心入口對照(轉接層依傳輸之關閉碼自訂其映射, 核心不規定線上之碼):
 
@@ -249,6 +250,7 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 | `protocol-violation` | `code`、`count` | 兩端 | 協定違規與累計次數 |
 | `hello-timeout` | 無 | 兩端 | 握手逾時(伺服端自`attach`、用戶端自`onConnect`起算`ackTimeoutMs`) |
 | `verify-late` | 無 | 伺服端 | 連線驗證或逐則驗證之結果晚於連線結束或`stopSessions`而被丟棄(不送hello、不回ack、不派發) |
+| `token-late` | 無 | 客戶端 | `cs.getAuthorization()`之失敗晚於較新之一次呼叫或會期永久關閉而被丟棄(只reject該次呼叫, 不發`error`) |
 | `execute-timeout` | `id` | 客戶端 | `execute`閒置逾時(`timeout`) |
 | `reply-dropped` | `id` | 伺服端 | 回覆已無處可送(連線已關或停止中) |
 | `stop` | `inflight` | 伺服端 | `stopSessions`時各連線之「名額內之請求數(執行中與驗證中)」加「外送中之推送與回覆數」之總和(推送與回覆之外送各計一筆, 並非只計執行中之請求) |
@@ -293,6 +295,12 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 | --- | --- | --- | --- |
 | `pm.resolve(v)`之`v.then`為取值器, 且每次讀取之結果不同 | 讀取兩次, 回覆可能不是呼叫當下之內容 | 只依第一次讀取回覆: 為函數者回覆其落定值, 拋錯者以該錯誤回覆失敗, 其餘回覆呼叫當下之`v` | 不必改 |
 | `ss.pushAll(data)`、`ss.pushTo(clientId, data)`之`data`於編碼時停止會期(`pushTo`另含結束該連線), 而`data`又不可序列化或過大 | reject該資料之錯誤, 不可序列化者並發`error`事件 | reject`'disconnected'`, 不發`error`事件 | 不必改 |
+
+- 晚於1.0.15之版本(線上格式不變, 與先前版本互通):
+
+| 項目 | 改前 | 改後 | 使用端該怎麼改 |
+| --- | --- | --- | --- |
+| `cs.getAuthorization()`之失敗晚於較新之一次呼叫, 或晚於會期永久關閉 | reject `'getToken failed'`, 並發`error('getToken failed')` | 只reject, 不發`error`; 以`trace`(或`onTrace`)之`token-late`觀察 | 不必改; 以`error`事件計算取權杖失敗之次數者改計`token-late` |
 
 ## Documentation
 [JSDoc](https://yuda-lyu.github.io/w-conver-core/docs/)

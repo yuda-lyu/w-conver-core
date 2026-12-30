@@ -1,13 +1,13 @@
 {
   "name": "w-conver-core",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "description": "與傳輸無關之w-conver協定與會期核心",
   "main": "dist/w-convercr.umd.js",
   "dependencies": {
-    "wsemi": "^1.9.129"
+    "wsemi": "^1.9.132"
   },
   "devDependencies": {
-    "w-package-tools": "^1.1.47"
+    "w-package-tools": "^1.1.49"
   },
   "scripts": {
     "test": "mocha --parallel \"test/*.test.mjs\" --timeout 180000",

@@ -2561,21 +2561,12 @@ describe('unit-session-client', function() {
         })
 
         //§7.3(11) 第 14 列
-        it('getAuthorization() 重疊呼叫: 只有最近一次之結果決定「取權杖失敗」之狀態; 較舊者晚到之失敗照發 error 而不改寫其後之終態', async() => {
-            //newer: 較新一次於舊者落定前之狀態; older: 較舊一次之結果; end: 何時關閉(較舊者成功時不發error, 無error一格)
-            let cases = [
-                ['resolved', 'rejected', 'error'],
-                ['resolved', 'rejected', 'after'],
-                ['resolved', 'resolved', 'after'],
-                ['pending', 'rejected', 'error'],
-                ['pending', 'rejected', 'after'],
-                ['pending', 'resolved', 'after'],
-                ['rejected', 'rejected', 'error'],
-                ['rejected', 'rejected', 'after'],
-                ['rejected', 'resolved', 'after'],
-            ]
-            for (let [newer, older, end] of cases) {
-                let lb = `${newer} ${older} ${end}`
+        it('getAuthorization() 重疊呼叫: 只有最近一次之結果決定「取權杖失敗」之狀態; 較舊者晚到之失敗只 reject 並發 trace(token-late), 不發 error, 不改寫其後之終態', async() => {
+            //newer: 較新一次於舊者落定前之狀態; older: 較舊一次之結果
+            let cases = ['resolved', 'pending', 'rejected'].flatMap((newer) => ['rejected', 'resolved'].map((older) => [newer, older]))
+            assert.strictEqual(cases.length, 6)
+            for (let [newer, older] of cases) {
+                let lb = `${newer} ${older}`
                 let gs = []
                 let getToken = () => new Promise((resolve, reject) => {
                     gs.push({ resolve, reject })
@@ -2596,9 +2587,7 @@ describe('unit-session-client', function() {
                 }
                 let n = evOf(t, 'error').length
                 assert.strictEqual(n, newer === 'rejected' ? 1 : 0, lb)
-                if (end === 'error') {
-                    t.wo.on('error', () => t.cs.close())
-                }
+                assert.strictEqual(trOf(t, 'token-late').length, 0, lb) //最近一次之結果不屬晚到
                 if (older === 'rejected') {
                     gs[0].reject(new Error('x'))
                     await rejects(p1, 'getToken failed', lb)
@@ -2607,17 +2596,55 @@ describe('unit-session-client', function() {
                     gs[0].resolve('old')
                     await resolves(p1, 'Bearer old', lb)
                 }
-                assert.deepStrictEqual(evOf(t, 'error').slice(n), older === 'rejected' ? [['getToken failed']] : [], lb)
-                if (end === 'after') {
-                    assert.strictEqual(waiting.state, 'pending', lb)
-                    t.cs.close()
-                }
+                assert.strictEqual(evOf(t, 'error').length, n, lb)
+                assert.deepStrictEqual(trOf(t, 'token-late'), older === 'rejected' ? [{ type: 'token-late' }] : [], lb)
+                assert.strictEqual(waiting.state, 'pending', lb)
+                t.cs.close()
                 let code = newer === 'rejected' ? 'getToken failed' : 'closed'
                 await rejects(waiting, code, lb)
                 await rejects(track(t.cs.execute('g', 1)), code, lb)
                 assert.deepStrictEqual(t.fc.closes, [code], lb) //終態原因即交給conn.close者
                 assert.deepStrictEqual(evOf(t, 'connClose'), [[code]], lb)
             }
+        })
+
+        //§7.3(11) 第 14 列
+        it('getAuthorization() 之失敗晚於永久關閉: 只 reject 並發 trace(token-late), 不發 error, 終態仍為先前之原因; 關閉前即失敗者照發 error', async() => {
+            //how: 關閉之途徑; code: 其終態; errs: 該途徑自己所發之error
+            let ways = [
+                ['close', (t) => t.cs.close(), 'closed', []],
+                ['shutdown', (t) => t.cs.shutdown('disconnected'), 'disconnected', []],
+                ['denied', (t) => t.cs.onDenied(), 'permission denied', [['permission denied']]],
+            ]
+            for (let [how, end, code, errs] of ways) {
+                for (let bad of [new Error('x'), undefined]) {
+                    let lb = `${how} ${lab(bad)}`
+                    let fail = null
+                    let t = setup({
+                        hello: false,
+                        opt: {
+                            getToken: () => new Promise((resolve, reject) => {
+                                fail = () => reject(bad)
+                            })
+                        }
+                    })
+                    let p = track(t.cs.getAuthorization())
+                    await idle()
+                    end(t)
+                    assert.deepStrictEqual(evOf(t, 'error'), errs, lb)
+                    fail()
+                    await rejects(p, 'getToken failed', lb)
+                    assert.deepStrictEqual(evOf(t, 'error'), errs, lb)
+                    assert.deepStrictEqual(trOf(t, 'token-late'), [{ type: 'token-late' }], lb)
+                    await rejects(track(t.cs.execute('g', 1)), code, lb)
+                }
+            }
+
+            //對照: 未關閉時同一失敗照發error, 不發token-late
+            let t = setup({ hello: false, opt: { getToken: () => Promise.reject(new Error('x')) } })
+            await rejects(track(t.cs.getAuthorization()), 'getToken failed')
+            assert.deepStrictEqual(evOf(t, 'error'), [['getToken failed']])
+            assert.strictEqual(trOf(t, 'token-late').length, 0)
         })
 
         //§7.3(11) 第 14 列
