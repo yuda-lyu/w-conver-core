@@ -316,7 +316,7 @@ function createServerSession(o) {
     //reply, 送回execute之回覆(getEnc取得encodeRes之結果, 不必回覆者不呼叫)
     function reply(st, id, rec, getEnc) {
         let enc = gone(st, rec) ? null : getEnc()
-        if (enc !== null && enc.bad) {
+        if (enc !== null && enc.bad && !gone(st, rec)) { //編碼途中已取消或連線已結束者只記reply-dropped, 不發error
             emitError(ERR.INVALID_OUTPUT)
         }
         if (rec.done) {

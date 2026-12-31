@@ -155,7 +155,7 @@ ss.stopSessions()
 | --- | --- | --- |
 | `sendChunk(meta, bytes, ackCb)` | 是 | 同伺服端 |
 | `close(reason)` | 是 | 關閉本次傳輸連線; `reason`恆為`ERR_CODES`之一。**核心呼叫用戶端之`close(reason)`表示會期已永久關閉**(`reason`即終態原因: `'closed'`、`'protocol error'`、`'protocol version mismatch'`、`'permission denied'`、`'getToken failed'`, 或轉接層給`cs.shutdown`之`code`), 該傳輸結束後轉接層不得重連; 唯一例外: 未提供`terminate`時, 暫時中斷(ack逾時之`'timeout'`等)亦改以`close(reason)`傳入(見下列`terminate`) |
-| `terminate(reason)` | 否 | 同伺服端; `reason`為`'timeout'`(ack逾時)或`'protocol error'`(內部非預期例外)。**核心呼叫`terminate`表示核心已視本次連線為暫時中斷**(在途呼叫已以`'disconnected'`落定, 其後之`cs.onDisconnect`為空操作), 轉接層結束傳輸後依自己之策略重連; 未提供`terminate`者改呼叫`close`, 此時轉接層無從由呼叫本身分辨永久與暫時, 故建議提供 |
+| `terminate(reason)` | 否 | 同伺服端; `reason`為`'timeout'`(ack逾時)或`'protocol error'`(內部非預期例外)。**核心呼叫`terminate`表示核心已視本次連線為暫時中斷**(在途呼叫已以`'disconnected'`落定, 其後之`cs.onDisconnect`為空操作), 轉接層結束傳輸後依自己之策略重連; 不要於其中呼叫`cs.close()`, 要永久關閉者於其後呼叫; 未提供`terminate`者改呼叫`close`, 此時轉接層無從由呼叫本身分辨永久與暫時, 故建議提供 |
 
 用戶端呼叫順序(每次傳輸連上): `cs.onConnect(conn)` → 轉接層送出客戶端hello(內容取`cs.hello()`與`await cs.getAuthorization()`: `{ v, chunkBytes, authorization }`) → 收到伺服端hello時`cs.onHello(h)`(此時才建立組裝與放行排隊之呼叫, 並發`connOpen`) → 每收到一片`cs.onChunk(meta, bytes, ack)` → 收到`'partial expired'`控制訊息時`cs.onPartialExpired(id)`; 傳輸層收到無法解成片段之訊框時`cs.onViolation()`(計一次協定違規, 累計3次永久關閉; 未連線者無作用) → 傳輸中斷時`cs.onDisconnect({ reason, code })`。另: 重連成功時由轉接層呼叫`cs.emit('connReconnect')`(**核心不發`connReconnect`**, 只發`connOpen`; 轉接層以通過hello為界, 於`cs.onHello(h)`之後發; 傳輸僅連上而未通過hello不算成功; **`connReconnect`與`connOpen`之先後不保證**——`connOpen`由核心於收到hello時發, `connReconnect`發於轉接層之呼叫點, 使用端不得倚賴兩者之順序); 放棄重連時`cs.shutdown('disconnected')`; 使用端關閉時`cs.close()`。`cs.hello()`回傳`{ v, chunkBytes }`(不含`t`與`authorization`, 由轉接層加上)。`await cs.getAuthorization()`可於建立傳輸之前先呼叫(其耗時不計入核心之握手期限); 於`cs.onConnect`之後才呼叫者, 其耗時計入握手期限。`getToken`失敗(`cs.getAuthorization()`reject `'getToken failed'`並發一次`error`)不使會期永久關閉, 是否重試、何時重試由轉接層決定(排隊中之呼叫保留至各自之`timeout`或下次連線)。
 
@@ -235,6 +235,9 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 - `ACK_CODES`: ack之拒收碼(轉接層回給對端之`ack`物件`{ ok: false, code }`, `code`須屬此表; 成功之ack為`{ ok: true }`)。共10個: `'protocol error'`、`'message too large'`、`'too many pending'`、`'server busy'`、`'partial expired'`、`'permission denied'`、`'no handler'`、`'handler error'`、`'invalid func: must be a non-empty string'`、`'invalid output: must be serializable'`。
 - `ERR_CODES`: 全部固定詞彙(落定值、`error`事件值與`conn.close(reason)`、`conn.terminate(reason)`之`reason`皆屬此表), 共23個: `'disconnected'`、`'disconnected by server'`、`'closed'`、`'permission denied'`、`'protocol error'`、`'protocol version mismatch'`、`'timeout'`、`'aborted'`、`'message too large'`、`'too many pending'`、`'server busy'`、`'no handler'`、`'handler error'`、`'getToken failed'`、`'invalid func: must be a non-empty string'`、`'invalid input: must be serializable'`、`'invalid output: must be serializable'`、`'listen failed'`、`'listener threw'`、`'partial expired'`、`'stop failed'`、`'invalid opt.signal: must be an AbortSignal'`、`'invalid verifyConn: must be a function, all connections will be denied'`。其中`'listen failed'`、`'stop failed'`供轉接層經`ss.emit('error', …)`發啟動與停止失敗之事件(核心本身不發); `conn.close(reason)`之`reason`為`ERR_CODES`任一: 核心自己會傳者為`'closed'`、`'permission denied'`、`'protocol error'`、`'protocol version mismatch'`、`'disconnected by server'`、`'disconnected'`、`'getToken failed'`(`cs.getAuthorization()`失敗後之`cs.shutdown`、`cs.close`), 以及`'timeout'`(ack逾時而轉接層未提供`terminate`時, 核心改以`close('timeout')`結束連線; 已提供`terminate`者傳給`terminate`); 另外`cs.shutdown(code)`之`code`(屬`ERR_CODES`者)由轉接層給定, 核心原樣傳入`conn.close(code)`(如轉接層呼叫`cs.shutdown('timeout')`則為`'timeout'`), 故轉接層之`close`須接受`ERR_CODES`任一詞彙。傳給`conn.terminate`者為`'timeout'`、`'protocol error'`、`'disconnected'`。兩表為唯一來源, 轉接層不自創詞彙。
 
+## 資料之種類
+`execute`之輸入與回覆、`push`、`pushAll`、`pushTo`之資料內, 各種型別陣列、`DataView`與Node之`Buffer`以原種類往返(wsemi 1.9.130起)。兩端所用之wsemi皆須為1.9.130以上: 較舊之一端讀不出`Uint8Array`、`Uint16Array`、`ArrayBuffer`以外之種類, 含這些種類之訊息整則以`'protocol error'`拒收並計一次協定違規。
+
 ## 資源上限與惡意輸入
 遠端輸入一律視為不可信: 片標頭(`id`須合`RE_ID`、`seq`與`total`須為安全整數且依序)、封套(`decodeEnvelope`)、hello(版本與片長範圍)皆先驗證; 遠端字串只當`Map`/`Set`之鍵, 不進`error`事件與預設診斷。上限(皆由`readSessionOpt`讀取): `chunkBytes`、`maxMessageBytes`、`maxPendingPerConn`、`maxPendingBytesPerConn`、`maxPendingBytesTotal`(伺服端)、`maxInflightPerConn`(伺服端)、`window`、`ackTimeoutMs`、`partialTtlMs`; 每連線累計3次協定違規即關閉。**片段物件數有界**: 多片訊息之非末片(`seq < total - 1`)長度須不小於`minChunk = Math.min(chunkBytes, MIN_CHUNK_BYTES)`(不足者`'protocol error'`並計違規; 末片不限; 協定版本2之合法送端非末片恆為`min(兩端chunkBytes)` ≥ `MIN_CHUNK_BYTES`, 不受影響), 單一訊息之片數上限`maxTotal = ceil(maxMessageBytes / minChunk)`與此下限共用同一個`minChunk`; 組裝中之訊息只保留非末片(末片到齊即組裝交付、不留), 故每連線最多可留之片段物件數為`min(floor(maxPendingBytesPerConn / minChunk), maxPendingPerConn * (maxTotal - 1))`。範圍與預設見`readSessionOpt`之JSDoc。封套(`decodeEnvelope`)解析後之`input`、`data`、回覆值之**巢狀深度無上限**(只受`maxMessageBytes`約束): 監聽者(`execute`、`clientPush`、`serverPush`)若遞迴走訪這些值, 須自行設定深度上限。
 
@@ -301,6 +304,12 @@ wsemi輔助函數(如`obj2u8arr`、`u8arr2obj`、`getDiag`、`getTrace`、`getOp
 | 項目 | 改前 | 改後 | 使用端該怎麼改 |
 | --- | --- | --- | --- |
 | `cs.getAuthorization()`之失敗晚於較新之一次呼叫, 或晚於會期永久關閉 | reject `'getToken failed'`, 並發`error('getToken failed')` | 只reject, 不發`error`; 以`trace`(或`onTrace`)之`token-late`觀察 | 不必改; 以`error`事件計算取權杖失敗之次數者改計`token-late` |
+
+- 晚於1.0.16之版本(線上格式不變, 與先前版本互通):
+
+| 項目 | 改前 | 改後 | 使用端該怎麼改 |
+| --- | --- | --- | --- |
+| `pm.resolve(v)`之`v`於編碼時(其`toJSON`或取值器內)取消該請求或結束該連線, 而`v`又不可序列化(`v`為Promise之落定值時) | 發`error('invalid output: must be serializable')` | 不發`error`; 以`trace`(或`onTrace`)之`reply-dropped`觀察 | 不必改 |
 
 ## Documentation
 [JSDoc](https://yuda-lyu.github.io/w-conver-core/docs/)

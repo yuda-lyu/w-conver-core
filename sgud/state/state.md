@@ -2,9 +2,9 @@
 
 本檔記載當前已開發功能之最新狀態(各功能做到哪裡、對應之規則帳本條目與測試檔、已知缺口與待辦、最近一次驗證),只記現況、不寫過程(過程寫入`sgud/exp/experience.md`).規則帳本(`sgud/rule/rulebook.md`)為藍圖、本檔為現況,兩者比對即知尚未做到者.過長時依功能類型拆為`state_<類型>.md`,本檔只留索引.
 
-## 一、總況(`package.json`版本1.0.12;修正輪cw1735、cc1835之改動晚於1.0.12)
+## 一、總況(`package.json`版本1.0.16;修正輪sh2053之改動晚於1.0.16)
 
-- 本套件為與傳輸無關之w-conver協定2與會期核心,入口`src/WConvercr.mjs`具名匯出18項(R-CR-03;`SESSION_OPT_KEYS`晚於1.0.12);`dist/w-convercr.umd.js`以`node toolg/gDistRollup.mjs`建置,`node test/tools/checkDist.mjs`核對匯出集合與型別.
+- 本套件為與傳輸無關之w-conver協定2與會期核心,入口`src/WConvercr.mjs`具名匯出18項(R-CR-03);`dist/w-convercr.umd.js`以`node toolg/gDistRollup.mjs`建置,`node test/tools/checkDist.mjs`核對匯出集合與型別.
 - 下游`w-conver-ws`、`w-conver-socketio`、`w-conver-ws-client-webworker`、`w-runq-ws`皆以本套件為核心;線上格式(協定版本2)不變,新舊版互通.
 - 測試檔19個(`test/unit-*.test.mjs`),行為表95列全部有測試(`node test/tools/checkRows.mjs`).
 - 兩端會期物件另提供轉接層鉤子:客戶端`cs.onViolation()`(轉接層自行偵測之畸形訊框,計入3次違規上限)、伺服端`verify-late`觀察事件(`verifyConn`逾握手期限才落定者);會期物件各成員皆有JSDoc.
@@ -41,7 +41,13 @@
 - 手組`po`(不經`readSessionOpt`)之`tokenType`仍只檢型別(`_kit.chkPo`),主控2026-12-29裁定維持。此項與其他刻意不做者見規則帳本〈四、刻意不做〉。
 - 已知限制(README已載):封套解析後之巢狀深度無上限(只受`maxMessageBytes`約束),監聽者遞迴走訪須自行設限;`getToken`自己拋出之錯誤若在訊息內帶新權杖,核心無法遮罩。
 
-## 四、最近一次驗證(2026-12-30,1.0.15之後)
+## 四、最近一次驗證(sh2053,2026-12-31,1.0.16之後)
+
+- 全套`npm test`:1225 passing、0 failing;wsemi 1.9.133.
+- 改動(R-CR-25):`execute`之回覆於編碼途中被取消或連線結束者,不論輸出可否序列化皆只記`reply-dropped`,不發`error`;README補`terminate`內不要呼叫`cs.close()`,與型別陣列、`DataView`、`Buffer`以原種類往返所需之wsemi版本.
+- 新增2案(取消、連線結束、未結束 × 可序列化、不可序列化;直接給物件與以Promise落定),以Promise落定者對改前之`src`轉紅,直接給物件者為釘住之現行行為;改動行之機械變異10項與改回舊寫法1項全數轉紅.
+
+### 前一次(1.0.15之後,2026-12-30)
 
 - 全套`npm test`:1223 passing、0 failing.
 - 改動(R-CR-12):`cs.getAuthorization()`之失敗晚於較新之一次呼叫或會期永久關閉者,只reject並發`trace('token-late')`,不發`error`;README〈轉接層之責任界線〉補`ss.checkConn`沒有期限、由轉接層計時.

@@ -452,6 +452,39 @@ describe('unit-snapshot', function() {
             }
         })
 
+        //規格: R-CR-25「重查先於資料之錯誤，已結束者…不發error」, 回覆只記reply-dropped
+        for (let [name, wrap] of [['物件', (v) => v], ['以物件落定之Promise', (v) => Promise.resolve(v)]]) {
+            it(`pm.resolve(${name})之輸出於編碼途中(toJSON)請求被取消或連線結束: 不論可否序列化皆不發error、不送出, reply-dropped恰一次; 未結束者照舊`, async() => {
+                for (let how of ['cancel', 'onClose', 'none']) {
+                    for (let v of [1, 1n]) {
+                        let n = 0
+                        let { fc, m } = await reqOf((pm, _, h) => {
+                            pm.resolve(wrap({
+                                toJSON: () => {
+                                    n += 1
+                                    if (how === 'cancel') {
+                                        feed(h.onChunk, { t: 'cancel', id: 'r1' })
+                                    }
+                                    if (how === 'onClose') {
+                                        h.onClose()
+                                    }
+                                    return v
+                                }
+                            }))
+                        })
+                        let label = `${how} ${typeof v}`
+                        let ended = how !== 'none'
+                        let bad = typeof v === 'bigint'
+                        assert.equal(n, 1, label)
+                        assert.deepEqual(m.ev.filter((e) => e[0] === 'error'), ended || !bad ? [] : [['error', 'invalid output: must be serializable']], label)
+                        assert.deepEqual(m.tr.filter((x) => x.type === 'reply-dropped').map((x) => x.id), ended ? ['r1'] : [], label)
+                        assert.deepEqual(fc.sent.map((_, i) => envOf(fc, i).state), ended ? [] : [bad ? 'error' : 'success'], label)
+                        assert.equal(m.timer.pending() > 0, !ended, label) //未結束者之回覆尚待ack
+                    }
+                }
+            })
+        }
+
         it('pushAll、pushTo後隨即改動資料, 送出者為呼叫當下之內容', async() => {
             let m = mkServer()
             let fc = createFakeConn()
