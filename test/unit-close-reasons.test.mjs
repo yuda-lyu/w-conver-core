@@ -76,6 +76,7 @@ describe('unit-close-reasons', function() {
             'closeConn(conn, ERR.CLOSED, c.hard)',
             'run(closeConn)',
             `conn.close('closed')`,
+            `run(() => conn.close('closed'))`,
         ]) {
             let r = closeReasons(edit('sessionServer.mjs', 'closeConn(conn, ERR.DISCONNECTED_BY_SERVER)', to))
             assert.equal(r.unknown.length, 1, `${to}: ${r.unknown.join('; ')}`)

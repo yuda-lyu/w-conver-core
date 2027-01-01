@@ -34,7 +34,7 @@ let MIN_CHUNK_BYTES = 16 * 1024
 let ENVELOPE_TYPES = Object.freeze(['req', 'res', 'push', 'err', 'cancel'])
 
 
-//ERR, 固定詞彙之具名表(本套件內部引用用; 對外只匯出值陣列ERR_CODES): reject值、error事件之msg、conn.close之reason皆取自此表
+//ERR, 固定詞彙之具名表(本套件內部引用用; 對外只匯出值陣列ERR_CODES): reject值、error事件之msg、conn.close之reason皆取自此表; CAN_NOT_CONNECT只作error事件之msg(見isEndCode)
 let ERR = Object.freeze({
     DISCONNECTED: 'disconnected',
     DISCONNECTED_BY_SERVER: 'disconnected by server',
@@ -59,15 +59,22 @@ let ERR = Object.freeze({
     STOP_FAILED: 'stop failed',
     INVALID_SIGNAL: 'invalid opt.signal: must be an AbortSignal',
     INVALID_VERIFY_CONN: 'invalid verifyConn: must be a function, all connections will be denied',
+    CAN_NOT_CONNECT: 'can not connect',
 })
 
 
 /**
- * 錯誤詞彙全表(reject值、error事件之msg與connClose之reason皆取自此表; 各轉接層不得增列)
+ * 錯誤詞彙全表(reject值、error事件之msg與connClose之reason皆取自此表; 各轉接層不得增列); 其中'can not connect'只作error事件之msg, 不作reject值與connClose之reason
  *
  * @memberof WConvercr
  */
 let ERR_CODES = Object.freeze(Object.values(ERR))
+
+
+//isEndCode, 是否可作為連線或會期結束之原因(reject值、connClose與conn.close之reason): 屬詞彙表而非只供通知者(連不上為暫時狀態, 呼叫仍在等候而未落定)
+function isEndCode(v) {
+    return v !== ERR.CAN_NOT_CONNECT && ERR_CODES.indexOf(v) >= 0
+}
 
 
 /**
@@ -96,5 +103,6 @@ export {
     ENVELOPE_TYPES,
     ERR,
     ERR_CODES,
+    isEndCode,
     ACK_CODES
 }

@@ -13,7 +13,7 @@ let KEYS_BOTH = ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendi
 
 //SESSION_OPT_KEYS, readSessionOpt於各端所讀之全部鍵(含已移除之鍵, debug由讀取器自讀故不列): 供轉接層併入getOptReader之known(未宣告之鍵於debug時提示), 不另抄一份
 const SESSION_OPT_KEYS = Object.freeze({
-    server: Object.freeze([...KEYS_BOTH, 'verifyConn', 'maxPendingBytesTotal', 'maxInflightPerConn']),
+    server: Object.freeze([...KEYS_BOTH, 'verifyConn', 'maxPendingBytesTotal', 'maxInflightPerConn', 'maxConns']),
     client: Object.freeze([...KEYS_BOTH, 'getToken', 'tokenType', 'timeout', 'token']),
 })
 
@@ -29,7 +29,7 @@ const SESSION_OPT_KEYS = Object.freeze({
  * 鍵(端; 種類與範圍; 預設):
  * - chunkBytes(兩端; 整數16384～1048576; 524288)、maxMessageBytes(兩端; 整數≥chunkBytes; max(100 MiB, chunkBytes))、maxPendingPerConn(兩端; 1～256; 16)、maxPendingBytesPerConn(兩端; ≥maxMessageBytes; maxMessageBytes)
  * - window(兩端; 1～16; 4)、ackTimeoutMs與partialTtlMs(兩端; 計時器毫秒1000～2147483647; 30000、60000)、onTrace與funLog(兩端; 可用回呼; 無)、logDetail(兩端; 布林; false)
- * - maxPendingBytesTotal(伺服端; ≥maxPendingBytesPerConn; min(max(4×maxMessageBytes, maxPendingBytesPerConn), MAX_SAFE_INTEGER))、maxInflightPerConn(伺服端; 1～1024; 64)、verifyConn(伺服端; 可用回呼; 未給全放行)
+ * - maxPendingBytesTotal(伺服端; ≥maxPendingBytesPerConn; min(max(4×maxMessageBytes, maxPendingBytesPerConn), MAX_SAFE_INTEGER))、maxInflightPerConn(伺服端; 1～1024; 64)、maxConns(伺服端; 同時連線數, 1～1000000; 10000; 其判定見createServerSession之admitConn)、verifyConn(伺服端; 可用回呼; 未給全放行)
  * - getToken(客戶端; 可用回呼, 同步或非同步; () => '')、tokenType(客戶端; 非空白字串, 空字串與只有空白者視為未給; 'Bearer')、timeout(客戶端; 計時器毫秒0～2147483647, 0不限; 300000)
  *
  * @memberof WConvercr
@@ -102,6 +102,7 @@ function readSessionOpt(rd, side) {
     if (isServer) {
         po.maxPendingBytesTotal = rd.int('maxPendingBytesTotal', Math.min(Math.max(4 * maxMessageBytes, maxPendingBytesPerConn), Number.MAX_SAFE_INTEGER), { use: 'safe', min: maxPendingBytesPerConn }, 'an integer not less than maxPendingBytesPerConn')
         po.maxInflightPerConn = rd.int('maxInflightPerConn', 64, { use: 'safe', min: 1, max: 1024 }, 'an integer from 1 to 1024')
+        po.maxConns = rd.int('maxConns', 10000, { use: 'safe', min: 1, max: 1000000 }, 'an integer from 1 to 1000000')
     }
 
     po.window = rd.int('window', 4, { use: 'safe', min: 1, max: 16 }, 'an integer from 1 to 16')

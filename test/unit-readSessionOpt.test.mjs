@@ -28,11 +28,11 @@ function fnVerify() {}
 function fnToken() {}
 function fnPlain() {}
 let asyncGen = async function* () {}
+let syncGen = function* () {} //產生器函數呼叫後不執行其內容, 不是可用之回呼(同asyncGen)
 let CALLBACKS = [
     function() {},
     () => 1,
     async() => 1,
-    function* () {},
     async function() {},
     fnPlain.bind(null),
 ]
@@ -46,6 +46,7 @@ let DEF_SERVER = {
     maxPendingBytesPerConn: 104857600,
     maxPendingBytesTotal: 419430400,
     maxInflightPerConn: 64,
+    maxConns: 10000,
     window: 4,
     ackTimeoutMs: 30000,
     partialTtlMs: 60000,
@@ -77,13 +78,13 @@ let DEF = { server: DEF_SERVER, client: DEF_CLIENT }
 
 //回傳之鍵集合(含debug; 伺服端另含verifyConn、verifyDenyAll、errs; 客戶端另含getToken、tokenType、timeout)
 let PO_KEYS = {
-    server: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'maxPendingBytesTotal', 'maxInflightPerConn', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'funLog', 'logDetail', 'verifyConn', 'verifyDenyAll', 'errs', 'debug'].sort(),
+    server: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'maxPendingBytesTotal', 'maxInflightPerConn', 'maxConns', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'funLog', 'logDetail', 'verifyConn', 'verifyDenyAll', 'errs', 'debug'].sort(),
     client: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'funLog', 'logDetail', 'getToken', 'tokenType', 'timeout', 'debug'].sort(),
 }
 
 //各端讀取之opt鍵(不含已移除之strSplitLength、token)
 let OPT_KEYS = {
-    server: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'maxPendingBytesTotal', 'maxInflightPerConn', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'funLog', 'logDetail', 'verifyConn'],
+    server: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'maxPendingBytesTotal', 'maxInflightPerConn', 'maxConns', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'funLog', 'logDetail', 'verifyConn'],
     client: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'funLog', 'logDetail', 'getToken', 'tokenType', 'timeout'],
 }
 
@@ -97,6 +98,7 @@ let FULL = {
             maxPendingBytesPerConn: 4000002,
             maxPendingBytesTotal: 9000003,
             maxInflightPerConn: 77,
+            maxConns: 8888,
             window: 7,
             ackTimeoutMs: 12345,
             partialTtlMs: 23456,
@@ -714,6 +716,25 @@ describe('unit-readSessionOpt', function() {
             ])
         })
 
+        it('maxConns(伺服端): 預設10000, 合法1～1000000(兩端含), 越界與無效取預設, 數字字串轉為數值', function() {
+            sweep('server', 'maxConns', [], [
+                [NONE, 10000],
+                [1, 1],
+                [2, 2],
+                [999999, 999999],
+                [1000000, 1000000],
+                [0, 10000],
+                [1000001, 10000],
+                [-1, 10000],
+                ['100', 100],
+                [' 512 ', 512],
+                ['0', 10000],
+                ['1000001', 10000],
+                [THROW, 10000],
+                ...bad(10000),
+            ])
+        })
+
         //§7.3(9) 第 16 列
         it('timeout(客戶端): 預設300000, 合法0(不限)～2147483647(兩端含), 越界與無效取預設, 數字字串轉為數值, -0為0', function() {
             sweep('client', 'timeout', [], [
@@ -766,7 +787,7 @@ describe('unit-readSessionOpt', function() {
 
         //§7.3(9) 第 9 列
         it('onTrace與funLog(兩端): 預設與非可用回呼(非函數、async generator函數、已撤銷之函數Proxy、讀取拋錯)取null', function() {
-            let invalids = ['fn', 'x', '', 1, 0, NaN, true, false, {}, [], { call() {} }, Symbol('s'), 8n, asyncGen, null, undefined, NONE, THROW]
+            let invalids = ['fn', 'x', '', 1, 0, NaN, true, false, {}, [], { call() {} }, Symbol('s'), 8n, asyncGen, syncGen, null, undefined, NONE, THROW]
             for (let side of SIDES) {
                 for (let key of ['onTrace', 'funLog']) {
                     let other = key === 'onTrace' ? 'funLog' : 'onTrace'
@@ -828,7 +849,7 @@ describe('unit-readSessionOpt', function() {
 
         //§7.3(9) 第 14 列
         it('getToken(客戶端): 非可用回呼(非函數、async generator函數、已撤銷之函數Proxy、讀取拋錯)取預設函數(呼叫得空字串)', function() {
-            let invalids = ['tok', 'Bearer x', '', 1, 0, NaN, true, false, {}, [], { call() {} }, Symbol('s'), 8n, asyncGen, null, undefined, NONE, THROW]
+            let invalids = ['tok', 'Bearer x', '', 1, 0, NaN, true, false, {}, [], { call() {} }, Symbol('s'), 8n, asyncGen, syncGen, null, undefined, NONE, THROW]
             for (let v of invalids.concat([revokedFn()])) {
                 let opt = withKey(omit(FULL.client.opt, ['getToken']), 'getToken', v)
                 let po = chk('client', opt, omit(FULL.client.exp, ['getToken']), `getToken=${lbl(v)}`)
@@ -909,7 +930,7 @@ describe('unit-readSessionOpt', function() {
 
         //§7.3(9) 第 13 列
         it('給了而非可用回呼(字串、數字、0、空字串、false、物件、async generator函數、已撤銷之函數Proxy): 全部拒絕且errs恰為一則固定訊息', function() {
-            let invalids = ['x', 'function', '', 0, 1, -1, NaN, false, true, {}, [], [fnVerify], { call: fnVerify }, Symbol('s'), 8n, asyncGen, Object('x')]
+            let invalids = ['x', 'function', '', 0, 1, -1, NaN, false, true, {}, [], [fnVerify], { call: fnVerify }, Symbol('s'), 8n, asyncGen, syncGen, Object('x')]
             for (let v of invalids) {
                 let po = chk('server', { verifyConn: v }, { verifyConn: null, verifyDenyAll: true, errs: [MSG_VERIFY] }, `verifyConn=${lbl(v)}`)
                 assert.strictEqual(po.errs.length, 1)
@@ -961,10 +982,10 @@ describe('unit-readSessionOpt', function() {
         //§7.3(9) 第 11 列
         //§7.3(9) 第 12 列
         //§7.3(9) 第 13 列
-        it('客戶端之回傳不含伺服端專屬鍵(maxPendingBytesTotal、maxInflightPerConn、verifyConn), 且不受其值影響', function() {
-            let opt = { ...FULL.client.opt, maxPendingBytesTotal: 9000003, maxInflightPerConn: 77, verifyConn: fnVerify }
+        it('客戶端之回傳不含伺服端專屬鍵(maxPendingBytesTotal、maxInflightPerConn、maxConns、verifyConn), 且不受其值影響', function() {
+            let opt = { ...FULL.client.opt, maxPendingBytesTotal: 9000003, maxInflightPerConn: 77, maxConns: 8888, verifyConn: fnVerify }
             let po = chk('client', opt, FULL.client.exp, 'client含伺服端鍵')
-            for (let k of ['maxPendingBytesTotal', 'maxInflightPerConn', 'verifyConn']) {
+            for (let k of ['maxPendingBytesTotal', 'maxInflightPerConn', 'maxConns', 'verifyConn']) {
                 assert.strictEqual(k in po, false, `client不含${k}`)
             }
         })
@@ -1039,6 +1060,7 @@ describe('unit-readSessionOpt', function() {
                 maxPendingBytesPerConn: -5,
                 maxPendingBytesTotal: {},
                 maxInflightPerConn: 9999,
+                maxConns: 1000001,
                 window: 99,
                 ackTimeoutMs: 5,
                 partialTtlMs: 'y',
@@ -1311,12 +1333,12 @@ describe('unit-readSessionOpt', function() {
 
         it('opt.debug為true時, 無效鍵各警告一則且不含值(字串值與數值皆然), 他端專屬鍵不警告', function() {
             let keys = {
-                server: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'maxPendingBytesTotal', 'maxInflightPerConn', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'logDetail', 'verifyConn'],
+                server: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'maxPendingBytesTotal', 'maxInflightPerConn', 'maxConns', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'logDetail', 'verifyConn'],
                 client: ['chunkBytes', 'maxMessageBytes', 'maxPendingPerConn', 'maxPendingBytesPerConn', 'window', 'ackTimeoutMs', 'partialTtlMs', 'onTrace', 'logDetail', 'getToken', 'tokenType', 'timeout'],
             }
             let others = {
                 server: ['getToken', 'tokenType', 'timeout'],
-                client: ['verifyConn', 'maxPendingBytesTotal', 'maxInflightPerConn'],
+                client: ['verifyConn', 'maxPendingBytesTotal', 'maxInflightPerConn', 'maxConns'],
             }
             let leaks = ['zz-sentinel', '987654321', '87654321']
             for (let side of SIDES) {
@@ -1361,6 +1383,7 @@ describe('unit-readSessionOpt', function() {
                 ['client', 'getToken', 5, `[${TAG}] invalid opt.getToken: must be a function, using default none`],
                 ['server', 'onTrace', 5, `[${TAG}] invalid opt.onTrace: must be a function, using default none`],
                 ['client', 'onTrace', 'x', `[${TAG}] invalid opt.onTrace: must be a function, using default none`],
+                ['server', 'maxConns', 0, `[${TAG}] invalid opt.maxConns: must be an integer from 1 to 1000000, using default 10000`],
                 ['server', 'logDetail', 'x', `[${TAG}] invalid opt.logDetail: must be a boolean, using default false`],
                 ['client', 'logDetail', 1, `[${TAG}] invalid opt.logDetail: must be a boolean, using default false`],
                 ['client', 'tokenType', 5, `[${TAG}] invalid opt.tokenType: must be a non-blank string, using default 'Bearer'`],

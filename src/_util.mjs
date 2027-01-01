@@ -1,7 +1,8 @@
 //本套件內部之小工具(不對外匯出; 底線起首之檔不列入建置入口與API一覽)
-//已查wsemi: 無「只收number之安全整數且大於0」之判定(ispint、iseint皆收數字字串, ispint另收超出安全整數者; 線上欄位與低階協定入口依N3只收原始number)、無可注入之計時器
+//已查wsemi: 只收number之整數判定有chkValue之N3, 惟下列判定於每片執行, 而chkValue每次另建結果物件(量測見帳本), 故自寫(ispint、iseint皆收數字字串, 不合線上欄位與低階協定入口之N3); 無可注入之計時器
 
 
+import pm2resolve from 'wsemi/src/pm2resolve.mjs'
 import { MIN_CHUNK_BYTES } from './protocol.mjs'
 
 
@@ -94,18 +95,13 @@ function snapKeys(obj, keys, bad) {
 
 
 /**
- * 隔離外部函數回傳之Promise(或thenable)之拒絕, 不成為未處理之rejection; 讀取或呼叫then時拋錯者亦隔離
+ * 隔離外部函數回傳之Promise之拒絕, 不成為未處理之rejection(不等待); 非Promise者(含只有then之物件)不作用
  *
  * @param {*} v 輸入外部函數之回傳值
  * @returns {undefined} 無回傳值
  */
 function muteThen(v) {
-    try {
-        if (v && typeof v.then === 'function') {
-            v.then(null, () => {})
-        }
-    }
-    catch (err) {}
+    pm2resolve(() => v)()
 }
 
 
@@ -140,14 +136,9 @@ function safeTrace(fn) {
     if (typeof fn !== 'function') {
         return null
     }
+    let run = pm2resolve(fn)
     return (type, info) => {
-        try {
-            let r = fn(type, info)
-            if (r && typeof r.then === 'function') {
-                r.then(null, () => {})
-            }
-        }
-        catch (err) {}
+        run(type, info) //同步呼叫而不等待
     }
 }
 

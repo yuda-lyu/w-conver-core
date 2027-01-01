@@ -84,6 +84,25 @@ describe('unit-entry', function() {
                 assert.throws(() => create({ po: { ...good().po, chunkBytes: 1 }, wo: evem() }), msg)
             })
 
+            it('po之各鍵逐一單獨不合(其餘俱合) → 同步拋錯invalid o.po', () => {
+                let msg = new RegExp(`^Error: invalid o\\.po: must be the result of readSessionOpt\\(rd, '${side}'\\)$`)
+                let own = {
+                    server: [
+                        ['maxPendingBytesTotal', 0], ['maxInflightPerConn', 0], ['maxConns', 0], ['maxConns', 1.5], ['maxConns', '5'], ['maxConns', undefined],
+                        ['verifyConn', 'x'], ['verifyDenyAll', 1], ['errs', null],
+                    ],
+                    client: [['timeout', -1], ['getToken', null], ['tokenType', 1]],
+                }
+                let bads = [
+                    ['maxMessageBytes', 0], ['maxPendingPerConn', 0], ['maxPendingBytesPerConn', 0], ['window', 0], ['ackTimeoutMs', -1], ['partialTtlMs', -1],
+                    ...own[side],
+                ]
+                for (let [k, v] of bads) {
+                    assert.throws(() => create({ po: { ...good().po, [k]: v }, wo: evem() }), msg, `${k}=${String(v)}`)
+                }
+                assert.doesNotThrow(() => create({ po: { ...good().po }, wo: evem() }), '基準: 各鍵俱合者可建構')
+            })
+
             it('wo缺或不是evem實例 → 同步拋錯invalid o.wo', () => {
                 for (let wo of [undefined, null, {}, { emit() {}, on() {} }, 'x']) {
                     assert.throws(() => create({ po: good().po, wo }), /^Error: invalid o\.wo: must be an evem instance$/)
@@ -159,17 +178,30 @@ describe('unit-entry', function() {
             }
         })
 
-        it('ss.attach: opt給了而非一般物件、或opt.verified給了而非布林 → 同步拋錯(verified為true會略過握手驗證, 不得靜默回退); 未給或合格者不拋', () => {
+        it('ss.attach: opt給了而非一般物件、或opt.verified給了而非布林 → 同步拋錯(verified為true會略過握手驗證, 不得靜默回退); 未給(undefined、null)或合格者不拋', () => {
             let ss = W.createServerSession({ po: mkPo('server', { funLog: () => {} }), wo: evem() })
             for (let opt of ['x', 5, true, [], [1], new Date(0), () => {}]) {
                 let c = createFakeConn({ id: 'o' + String(Math.random()).slice(2, 8) }).conn
-                assert.throws(() => ss.attach(c, opt), /^Error: invalid opt: must be a plain object$/)
+                assert.throws(() => ss.attach(c, opt), /^Error: invalid opt: must be a readable object$/)
             }
-            for (let v of ['true', 1, 0, null, {}, []]) {
+            for (let v of ['true', 1, 0, NaN, {}, [], new Date(0), () => true]) {
                 let c = createFakeConn({ id: 'v' + String(Math.random()).slice(2, 8) }).conn
                 assert.throws(() => ss.attach(c, { verified: v }), /^Error: invalid opt\.verified: must be a boolean$/)
             }
-            for (let opt of [undefined, null, {}, { verified: undefined }, { verified: false }, { verified: true }]) {
+            let boom = Object.defineProperty({}, 'verified', {
+                get() {
+                    throw new Error('boom')
+                },
+                enumerable: true,
+            })
+            assert.throws(() => ss.attach(createFakeConn({ id: 'boom' }).conn, boom), /^Error: invalid opt\.verified: must be a boolean$/)
+            //null與未給相同: 仍須通過握手(送出之片以protocol error拒絕), 不視為已驗證
+            for (let verified of [null, undefined, false]) {
+                let acks = []
+                ss.attach(createFakeConn({ id: `n${String(verified)}` }).conn, { verified }).onChunk({ id: 'a', seq: 0, total: 1 }, new Uint8Array(1), (r) => acks.push(r))
+                assert.deepStrictEqual(acks, [{ ok: false, code: 'protocol error' }])
+            }
+            for (let opt of [undefined, null, {}, { verified: undefined }, { verified: null }, { verified: false }, { verified: true }]) {
                 let c = createFakeConn({ id: 'g' + String(Math.random()).slice(2, 8) }).conn
                 assert.doesNotThrow(() => ss.attach(c, opt))
             }

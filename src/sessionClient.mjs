@@ -1,7 +1,8 @@
 import genID from 'wsemi/src/genID.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
 import isAbortSignal from 'wsemi/src/isAbortSignal.mjs'
-import { PROTOCOL_VERSION, ERR, ERR_CODES, ACK_CODES } from './protocol.mjs'
+import pm2resolve from 'wsemi/src/pm2resolve.mjs'
+import { PROTOCOL_VERSION, ERR, isEndCode, ACK_CODES } from './protocol.mjs'
 import { encodeEnvelope, decodeEnvelope, toU8, withAuthorization } from './envelope.mjs'
 import { createAssembler } from './assembler.mjs'
 import { createKit, okConn } from './_kit.mjs'
@@ -18,6 +19,7 @@ import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
  * - close(reason)、terminate(reason, 選用): 關閉連線; terminate用於已交給傳輸之位元組無從收回時(ack逾時), 未提供則以close代之; reason恆為ERR_CODES之一
  *
  * 呼叫順序(每次傳輸連上): cs.onConnect(conn) → 轉接層送出客戶端hello(內容取cs.hello()與cs.getAuthorization()) → 收到伺服端hello時cs.onHello(h) → 每片呼叫cs.onChunk(meta, bytes, ack); 收到伺服端之'partial expired'控制訊息時cs.onPartialExpired(id); 傳輸層收到無法解成片段之訊框時cs.onViolation(計一次協定違規) → 傳輸中斷時cs.onDisconnect({ reason, code })
+ * 連不上: 每一次建立傳輸失敗(連線被拒、逾時、對端以非成功之狀態碼回應、握手完成前中斷)時由轉接層呼叫cs.onConnectFail({ status, retry, getDetail })(已呼叫onConnect者先onDisconnect); 次數、期間與只通知一次之判定皆由核心負責
  * 另: 傳輸之重連成功時由轉接層呼叫cs.emit('connReconnect')(核心不發connReconnect, 只於收到hello時發connOpen; 兩者之先後不保證); 握手被伺服端拒絕時cs.onDenied(); 傳輸放棄重連時cs.shutdown('disconnected'); 使用端關閉時cs.close()
  *
  * 入站方法(onHello、onChunk、onPartialExpired、onViolation、onDisconnect)不辨識事件來自哪一條連線: 轉接層須丟棄舊連線之遲到事件(以連線物件或世代比對), 否則舊連線之事件會作用於新連線; 惟已無連線(已中斷或永久關閉)時遲到之片靜默丟棄
@@ -30,7 +32,7 @@ import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
  * 全部計時器(hello逾時、閒置逾時、ack逾時、組裝逾時)經o.timer(未給用全域計時器), 其觸發皆可由trace觀察; 落定或關閉後不殘留計時器
  * 監聽者、getToken、cbProgress、onTrace、funLog與conn之成員拋錯或回傳被拒絕之Promise時皆被隔離, 不會成為uncaughtException或unhandled rejection
  *
- * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(客戶端之scope只有'conn'; 'total'、'inflight'與'sends'僅伺服端)、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'token-late': {}、'execute-timeout': { id }
+ * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(客戶端之scope只有'conn'; 'total'、'inflight'與'sends'僅伺服端)、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'token-late': {}、'execute-timeout': { id }、'connect-failed': { attempt, status }(見onConnectFail)
  *
  * @memberof WConvercr
  * @param {Object} o 輸入設定物件
@@ -39,7 +41,7 @@ import { snapKeys, isChunkBytes, u8Len } from './_util.mjs'
  * @param {Function} [o.diag] 輸入wsemi getDiag所得之診斷函數, 未給則依po.logDetail與po.funLog建立
  * @param {Function} [o.trace] 輸入觀察通知函數(type, info), 未給則依po.onTrace建立
  * @param {Object} [o.timer] 輸入計時器{ setTimeout, clearTimeout }, 未給用全域
- * @returns {Object} 回傳{ hello, getAuthorization, onConnect, onHello, onChunk, onPartialExpired, onDisconnect, onDenied, onViolation, shutdown, execute, push, close, emit }; o之鍵不合時同步拋錯invalid o.<鍵>: ...
+ * @returns {Object} 回傳{ hello, getAuthorization, onConnect, onHello, onChunk, onPartialExpired, onDisconnect, onConnectFail, onDenied, onViolation, shutdown, execute, push, close, emit }; o之鍵不合時同步拋錯invalid o.<鍵>: ...
  */
 function createClientSession(o) {
     let kit = createKit(o, 'client')
@@ -56,6 +58,7 @@ function createClientSession(o) {
     let outs = new Set() //本次連線上之cancel外送(不屬任一呼叫, 連線結束時一併取消)
     let lastAuth = '' //最近一次取得之authorization, 列為診斷細節之秘密
     let authFailed = false //最近一次getAuthorization(握手之權杖)已失敗: 其後之shutdown、close以此為終態原因; 再次呼叫時清除
+    let failCount = 0 //本段連不上期間之失敗次數: 自第一次失敗起算, 握手通過即歸零
     let authSeq = 0 //getAuthorization之呼叫序號: 重疊呼叫時較舊者之結果可晚到, 只有最近一次者可改authFailed
 
     //emitSafe, 通知型事件(connOpen、connClose、connReconnect、error、cs.emit所發者): 監聽者失敗之診斷細節另遮罩最近一次之權杖(與serverPush同等)
@@ -105,13 +108,13 @@ function createClientSession(o) {
      *
      * @memberof WConvercr
      * @function shutdown
-     * @param {String} code 輸入關閉原因(須屬ERR_CODES, 否則以'disconnected'代)
+     * @param {String} code 輸入關閉原因(須屬ERR_CODES且不為'can not connect', 否則以'disconnected'代)
      * @returns {undefined} 無回傳值
      */
     function shutdown(code) {
         if (closedCode === null) {
             let c = authFailed ? ERR.GET_TOKEN_FAILED : code //已發生之首個原因
-            closedCode = ERR_CODES.indexOf(c) >= 0 ? c : ERR.DISCONNECTED
+            closedCode = isEndCode(c) ? c : ERR.DISCONNECTED
         }
         let cn = conn
         conn = null
@@ -543,21 +546,22 @@ function createClientSession(o) {
      * @memberof WConvercr
      * @function onHello
      * @param {Object} h 輸入伺服端hello({ v, chunkBytes, maxMessageBytes })
-     * @returns {undefined} 無回傳值
+     * @returns {Boolean} 回傳本次呼叫是否使連線通過握手(重複之hello、不合者、已中斷或已永久關閉者為false)
      */
     function onHello(h) {
         if (conn === null || hello !== null || closedCode !== null) {
-            return
+            return false
         }
         let s = isPlainObj(h) ? snapKeys(h, ['v', 'chunkBytes', 'maxMessageBytes']) : null
         let ok = s !== null && s.v === PROTOCOL_VERSION && isChunkBytes(s.chunkBytes) &&
             Number.isSafeInteger(s.maxMessageBytes) && s.maxMessageBytes >= s.chunkBytes
         if (!ok) {
             protocolMismatch()
-            return
+            return false
         }
         clearT(helloTimer)
         helloTimer = null
+        failCount = 0
         hello = { chunkBytes: s.chunkBytes, maxMessageBytes: s.maxMessageBytes }
         let asm = createAssembler({
             chunkBytes: po.chunkBytes,
@@ -580,6 +584,7 @@ function createClientSession(o) {
         }
         waiters.clear()
         emitSafe('connOpen')
+        return true
     }
 
     //handleChunk
@@ -597,15 +602,7 @@ function createClientSession(o) {
             hit(ERR.PROTOCOL_ERROR) //每片須帶ack(與伺服端同)
             return
         }
-        let ackSafe = (r) => {
-            try {
-                let v = ack(r)
-                if (v && typeof v.catch === 'function') {
-                    v.catch(() => {})
-                }
-            }
-            catch (err) {}
-        }
+        let ackSafe = pm2resolve(ack) //同步呼叫而不等待; 拋錯與拒絕皆隔離
         if (inConn === null) {
             ackSafe({ ok: false, code: ERR.PROTOCOL_ERROR })
             hit(ERR.PROTOCOL_ERROR)
@@ -720,14 +717,48 @@ function createClientSession(o) {
      *
      * @memberof WConvercr
      * @function onDisconnect
-     * @param {Object} info 輸入{ reason, code }: code為'disconnected by server'(伺服端主動斷線, 另發error)或其他值(視為'disconnected'); reason限ERR_CODES之一, 其餘取code
+     * @param {Object} info 輸入{ reason, code }: code為'disconnected by server'(伺服端主動斷線, 另發error)或其他值(視為'disconnected'); reason限ERR_CODES之一(不含'can not connect'), 其餘取code
      * @returns {undefined} 無回傳值
      */
     function onDisconnect(info) {
         let s = isPlainObj(info) ? snapKeys(info, ['reason', 'code']) : {}
         let code = s.code === ERR.DISCONNECTED_BY_SERVER ? ERR.DISCONNECTED_BY_SERVER : ERR.DISCONNECTED
-        let reason = ERR_CODES.indexOf(s.reason) >= 0 ? s.reason : code
+        let reason = isEndCode(s.reason) ? s.reason : code
         disconnectCore(reason, code)
+    }
+
+    /**
+     * 一次建立傳輸失敗時呼叫(連線被拒、逾時、對端以非成功之狀態碼回應、握手完成前中斷): 發trace('connect-failed', { attempt, status }); 每一段連不上之期間之第一次失敗另發error('can not connect')(先診斷後事件)
+     *
+     * 期間自第一次失敗起算, 至握手通過(onHello收到合格之hello)為止; attempt為該期間之第幾次失敗(1起). 該詞只作error事件之值: 等候中之呼叫不因此落定, 仍依佇列政策等待
+     * 已呼叫onConnect者先呼叫onDisconnect再呼叫本函數; 已有確定原因而永久關閉者無作用(不計次、不通知). 不會再重試者給retry為false: 只發觀察事件, 其後由轉接層以shutdown永久關閉並發其現行之通知
+     * 通知之途中(trace、診斷、error監聽者)同步關閉者, 其後之通知不再發出; 轉接層於本函數返回後須以現行狀態決定是否排定重連
+     *
+     * @memberof WConvercr
+     * @function onConnectFail
+     * @param {Object} [info] 輸入{ status, retry, getDetail }
+     * @param {Integer} [info.status] 輸入對端回應之HTTP狀態碼(100～599之整數), 其他值視為取不到(觀察事件無此鍵)
+     * @param {Boolean} [info.retry] 輸入是否會再重試, 只有false代表不會
+     * @param {Function} [info.getDetail] 輸入取得原錯誤之函數, 其值只進診斷之遮罩細節
+     * @returns {undefined} 無回傳值
+     */
+    function onConnectFail(info) {
+        if (closedCode !== null) {
+            return
+        }
+        let s = isPlainObj(info) ? snapKeys(info, ['status', 'retry', 'getDetail']) : {}
+        failCount += 1
+        let attempt = failCount
+        if (trace) {
+            trace('connect-failed', Number.isInteger(s.status) && s.status >= 100 && s.status <= 599 ? { attempt, status: s.status } : { attempt })
+        }
+        if (attempt > 1 || s.retry === false || closedCode !== null) {
+            return
+        }
+        kit.callD(diagAuth(lastAuth), ERR.CAN_NOT_CONNECT, undefined, typeof s.getDetail === 'function' ? s.getDetail : undefined, 'error')
+        if (closedCode === null) { //診斷輸出內同步關閉者不再發事件
+            emitSafe('error', ERR.CAN_NOT_CONNECT)
+        }
     }
 
     /**
@@ -835,6 +866,7 @@ function createClientSession(o) {
         onChunk,
         onPartialExpired,
         onDisconnect,
+        onConnectFail,
         onDenied,
         onViolation,
         shutdown,

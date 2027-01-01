@@ -43,6 +43,7 @@ let EXPECT_ERR = [
     'invalid input: must be serializable',
     'invalid output: must be serializable',
     'listen failed',
+    'can not connect',
     'listener threw',
     'partial expired',
     'stop failed',
@@ -212,15 +213,15 @@ describe('unit-protocol', function() {
 
     describe('ERR_CODES本地固定詞彙', function() {
 
-        it('恰為23個固定詞彙(集合相等)', function() {
+        it('恰為24個固定詞彙(集合相等)', function() {
             assert.strictEqual(Array.isArray(ERR_CODES), true)
-            assert.strictEqual(ERR_CODES.length, 23)
+            assert.strictEqual(ERR_CODES.length, 24)
             assert.deepStrictEqual([...ERR_CODES].sort(), [...EXPECT_ERR].sort())
         })
 
-        it('23個詞彙互不重複', function() {
-            assert.strictEqual(new Set(ERR_CODES).size, 23)
-            assert.strictEqual(new Set(EXPECT_ERR).size, 23)
+        it('24個詞彙互不重複', function() {
+            assert.strictEqual(new Set(ERR_CODES).size, 24)
+            assert.strictEqual(new Set(EXPECT_ERR).size, 24)
         })
 
         it('每個詞彙皆為非空字串', function() {
@@ -249,12 +250,12 @@ describe('unit-protocol', function() {
                 assert.strictEqual(ERR_CODES.includes(c), true, c)
             }
             assert.strictEqual(ACK_CODES.length < ERR_CODES.length, true)
-            //ERR_CODES內不屬線上詞彙者恰13個
+            //ERR_CODES內不屬線上詞彙者恰14個
             assert.deepStrictEqual(
                 [...ERR_CODES].filter((c) => !ACK_CODES.includes(c)).sort(),
                 [
                     'disconnected', 'disconnected by server', 'closed', 'protocol version mismatch', 'timeout', 'aborted', 'getToken failed',
-                    'invalid input: must be serializable', 'listen failed', 'listener threw', 'stop failed',
+                    'invalid input: must be serializable', 'listen failed', 'can not connect', 'listener threw', 'stop failed',
                     'invalid opt.signal: must be an AbortSignal',
                     'invalid verifyConn: must be a function, all connections will be denied'
                 ].sort()

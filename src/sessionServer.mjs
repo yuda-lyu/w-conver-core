@@ -3,6 +3,9 @@ import genPm from 'wsemi/src/genPm.mjs'
 import genID from 'wsemi/src/genID.mjs'
 import maskDiagErr from 'wsemi/src/maskDiagErr.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
+import getOptReader from 'wsemi/src/getOptReader.mjs'
+import pm2resolve from 'wsemi/src/pm2resolve.mjs'
+import setOwnKey from 'wsemi/src/setOwnKey.mjs'
 import { PROTOCOL_VERSION, ERR } from './protocol.mjs'
 import { encodeEnvelope, decodeEnvelope } from './envelope.mjs'
 import { createAssembler } from './assembler.mjs'
@@ -19,8 +22,7 @@ function copyBag(v) {
     let r = Object.getPrototypeOf(v) === null ? Object.create(null) : {}
     for (let k of Object.keys(v)) {
         let x = v[k]
-        //以定義屬性寫入: 鍵名__proto__(可由遠端之查詢字串決定)為一般鍵, 不改原型
-        Object.defineProperty(r, k, { value: Array.isArray(x) ? [...x] : x, enumerable: true, configurable: true, writable: true })
+        setOwnKey(r, k, Array.isArray(x) ? [...x] : x) //鍵名__proto__(可由遠端之查詢字串決定)為一般鍵, 不改原型
     }
     return r
 }
@@ -37,6 +39,7 @@ function copyBag(v) {
  * - sendControl(obj): 送出控制訊息, obj為{ t:'hello', v, chunkBytes, maxMessageBytes }(轉接層可附加傳輸鍵)或{ t:'partial expired', id }
  * - close(reason)、terminate(reason, 選用): 關閉連線; terminate用於已交給傳輸之位元組無從收回時(ack逾時), 未提供則以close代之; reason恆為ERR_CODES之一
  *
+ * 連線數上限(maxConns): 轉接層於建立傳輸(升級)之前以admitConn(目前連線數)詢問, 回傳false者以傳輸之拒絕方式回應而不建立連線; 觀察事件與error之通知由核心負責
  * 呼叫順序: attach(conn) → (未驗證模式)收到對端hello時呼叫回傳之onHello(h) → 每片呼叫onChunk(meta, bytes, ack); 傳輸層收到無法解成片段之訊框(如文字訊框、長度不合之二進位框)時呼叫onViolation(計一次協定違規) → 傳輸關閉時呼叫onClose(); 停止服務時先呼叫ss.stopSessions()再拆除傳輸
  * 回傳之處理器綁定該次attach之連線; 同一傳輸物件重連時須重新attach(新conn.id), 並丟棄舊連線之遲到事件(核心不辨識事件來源)
  *
@@ -50,7 +53,7 @@ function copyBag(v) {
  * 監聽者、verifyConn、onTrace、funLog與conn之成員拋錯或回傳被拒絕之Promise時皆被隔離, 不會成為uncaughtException或unhandled rejection
  *
  * 身分驗證責任: 本套件不驗證權杖, 只於握手(apiType為'connect')與每則請求('execute'、'push')呼叫po.verifyConn, 嚴格回true(或resolve true)才放行; 未給verifyConn則全放行, 給了而無效則全拒絕; 使用方須自行完整驗證(權杖有效、使用者存在且啟用、部署方授權)
- * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(scope為'conn'、'total'、'inflight'或'sends'(推送逾外送上限); 後三者僅伺服端有)、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'verify-late': {}(連線驗證或逐則驗證之結果晚於連線結束或停止而被丟棄)、'reply-dropped': { id }、'stop': { inflight }(各連線之名額內請求數與外送中之推送與回覆數之總和)
+ * trace事件(type: 欄位): 'protocol-violation': { code, count }、'over-budget': { scope }(scope為'conn'、'total'、'inflight'或'sends'(推送逾外送上限); 後三者僅伺服端有)、'partial-expired': { id }、'send-chunk'與'ack'與'ack-timeout': { id, seq }、'hello-timeout': {}、'verify-late': {}(連線驗證或逐則驗證之結果晚於連線結束或停止而被丟棄)、'reply-dropped': { id }、'stop': { inflight }(各連線之名額內請求數與外送中之推送與回覆數之總和)、'conn-refused': { count, max }(見admitConn)
  *
  * @memberof WConvercr
  * @param {Object} o 輸入設定物件
@@ -59,7 +62,7 @@ function copyBag(v) {
  * @param {Function} [o.diag] 輸入wsemi getDiag所得之診斷函數, 未給則依po.logDetail與po.funLog建立
  * @param {Function} [o.trace] 輸入觀察通知函數(type, info), 未給則依po.onTrace建立
  * @param {Object} [o.timer] 輸入計時器{ setTimeout, clearTimeout }, 未給用全域
- * @returns {Object} 回傳{ checkConn, hello, attach, pushAll, pushTo, connIds, stopSessions, emit }; o之鍵不合時同步拋錯invalid o.<鍵>: ...
+ * @returns {Object} 回傳{ admitConn, checkConn, hello, attach, pushAll, pushTo, connIds, stopSessions, emit }; o之鍵不合時同步拋錯invalid o.<鍵>: ...
  */
 function createServerSession(o) {
     let kit = createKit(o, 'server')
@@ -68,6 +71,7 @@ function createServerSession(o) {
     //states, 每連線狀態(鍵為轉接層給之連線id)
     let states = new Map()
     let stopping = false
+    let full = false //本段滿載期間已以error通知(連線數降到上限以下後清除)
 
     //asm, 全部連線共用之組裝器(全域位元組上限)
     let asm = createAssembler({
@@ -120,6 +124,35 @@ function createServerSession(o) {
      */
     function hello() {
         return { v: PROTOCOL_VERSION, chunkBytes: po.chunkBytes, maxMessageBytes: po.maxMessageBytes }
+    }
+
+    /**
+     * 判定是否可再建立一條傳輸連線(maxConns): 轉接層於建立傳輸(升級)之前呼叫, 回傳false者不建立該連線
+     *
+     * 每次拒絕發trace('conn-refused', { count, max }); 每一段滿載期間只發一次error('server busy'): 自第一次拒絕起算, 至其後某次呼叫之連線數低於上限為止(連線數只於獲准後增加, 故再度滿載之前必有該次呼叫); 已停止者不發error
+     * 連線數由轉接層計: 自傳輸建立完成起算, 含尚未通過握手者(connIds不含之), 傳輸結束即扣除; 獲准後至建立完成之間有非同步空檔之傳輸, 須把已獲准而未建立者計入
+     *
+     * @memberof WConvercr
+     * @function admitConn
+     * @param {Integer} count 輸入目前之連線數(不含本次)
+     * @returns {Boolean} 回傳是否可建立; count非0以上之安全整數時同步拋錯invalid count: must be a non-negative integer
+     */
+    function admitConn(count) {
+        if (!Number.isSafeInteger(count) || count < 0) {
+            throw new Error('invalid count: must be a non-negative integer')
+        }
+        if (count < po.maxConns) {
+            full = false
+            return true
+        }
+        if (trace) {
+            trace('conn-refused', { count, max: po.maxConns })
+        }
+        if (!full && !stopping) {
+            full = true //先記下再通知
+            emitError(ERR.SERVER_BUSY)
+        }
+        return false
     }
 
     /**
@@ -535,15 +568,7 @@ function createServerSession(o) {
             st.viol.hit(ERR.PROTOCOL_ERROR)
             return
         }
-        let ackSafe = (r) => {
-            try {
-                let v = ack(r)
-                if (v && typeof v.catch === 'function') {
-                    v.catch(() => {})
-                }
-            }
-            catch (err) {}
-        }
+        let ackSafe = pm2resolve(ack) //同步呼叫而不等待; 拋錯與拒絕皆隔離
         if (!st.ready) {
             //hello前收到資料片
             ackSafe({ ok: false, code: ERR.PROTOCOL_ERROR })
@@ -618,18 +643,7 @@ function createServerSession(o) {
         if (typeof c.id !== 'string' || c.id === '') {
             throw new Error('invalid conn.id: must be a non-empty string')
         }
-        let verified = false //true會略過握手驗證, 故給了而非布林者拋錯
-        if (opt !== undefined && opt !== null) {
-            if (!isPlainObj(opt)) {
-                throw new Error('invalid opt: must be a plain object')
-            }
-            let bad = []
-            let v = snapKeys(opt, ['verified'], bad).verified
-            if (bad.length > 0 || (v !== undefined && typeof v !== 'boolean')) {
-                throw new Error('invalid opt.verified: must be a boolean')
-            }
-            verified = v === true
-        }
+        let verified = getOptReader('w-conver-core', opt).assertOpt().strictBol('verified', false) //true會略過握手驗證, 故給了而非布林者拋錯; 未給(undefined、null)為仍須驗證
         if (stopping) {
             closeConn(conn, ERR.DISCONNECTED_BY_SERVER)
             return noop
@@ -862,7 +876,7 @@ function createServerSession(o) {
         emitSafe(name, ...args)
     }
 
-    return { checkConn, hello, attach, pushAll, pushTo, connIds, stopSessions, emit }
+    return { admitConn, checkConn, hello, attach, pushAll, pushTo, connIds, stopSessions, emit }
 }
 
 

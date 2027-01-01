@@ -1,6 +1,7 @@
 import isu8arr from 'wsemi/src/isu8arr.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
 import isCallbackFun from 'wsemi/src/isCallbackFun.mjs'
+import pm2resolve from 'wsemi/src/pm2resolve.mjs'
 import { RE_ID, ACK_CODES, ERR } from './protocol.mjs'
 import { isPosInt, isTimerMs, pickTimer, snapKeys, safeTrace, muteThen } from './_util.mjs'
 
@@ -197,13 +198,7 @@ function prepareSend(opt, onSettled) {
             trace('ack', { id, seq })
         }
         if (onAck !== null && !settled) { //trace內同步取消者不再通知進度
-            try {
-                let r2 = onAck(ackedBytes, n)
-                if (r2 && typeof r2.then === 'function') {
-                    r2.then(null, () => {})
-                }
-            }
-            catch (err) {}
+            pm2resolve(onAck)(ackedBytes, n) //同步呼叫而不等待; 拋錯與拒絕皆隔離
         }
         if (acked === total) {
             finish(true, { total, bytes: n })

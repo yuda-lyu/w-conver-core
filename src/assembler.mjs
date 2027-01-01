@@ -1,4 +1,5 @@
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
+import pm2resolve from 'wsemi/src/pm2resolve.mjs'
 import { RE_ID, MIN_CHUNK_BYTES, ERR } from './protocol.mjs'
 import { toU8 } from './envelope.mjs'
 import { maxChunks } from './chunks.mjs'
@@ -221,13 +222,7 @@ function createAssembler(opt) {
                     if (trace) {
                         trace('partial-expired', { id })
                     }
-                    try {
-                        let r = onExpire(connKey, id)
-                        if (r && typeof r.then === 'function') {
-                            r.then(null, () => {})
-                        }
-                    }
-                    catch (err) {}
+                    pm2resolve(onExpire)(connKey, id) //同步呼叫而不等待; 拋錯與拒絕皆隔離
                 }, partialTtlMs)
             }
             e.parts.push(new Uint8Array(u8)) //複製, 不持有傳輸層之緩衝

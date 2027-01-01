@@ -193,12 +193,87 @@ describe('unit-session-server', function() {
                 assert.throws(() => createServerSession(o), re)
             }
             let ss = createServerSession({ po, wo })
-            for (let k of ['checkConn', 'hello', 'attach', 'pushAll', 'pushTo', 'connIds', 'stopSessions', 'emit']) {
+            for (let k of ['admitConn', 'checkConn', 'hello', 'attach', 'pushAll', 'pushTo', 'connIds', 'stopSessions', 'emit']) {
                 assert.strictEqual(typeof ss[k], 'function', k)
             }
         })
 
     })
+
+    describe('admitConn', function() {
+
+        let refused = (s) => traces(s, 'conn-refused').map(({ type, ...x }) => x)
+
+        it('連線數低於上限回true, 達上限回false並發conn-refused({ count, max }); 每段滿載期間只發一次error(server busy), 降到上限以下後重新計', function() {
+            for (let max of [1, 2]) {
+                let s = mkSrv({ opt: { maxConns: max } })
+                for (let n = 0; n < max; n++) {
+                    assert.strictEqual(s.ss.admitConn(n), true)
+                }
+                assert.deepStrictEqual(s.ev, [])
+                for (let i = 0; i < 3; i++) {
+                    assert.strictEqual(s.ss.admitConn(max), false)
+                }
+                assert.deepStrictEqual(refused(s), [{ count: max, max }, { count: max, max }, { count: max, max }])
+                assert.deepStrictEqual(errs(s), ['server busy'])
+                assert.deepStrictEqual(s.logs.map((l) => l.label), ['server busy'])
+                //釋出一名額後再滿
+                assert.strictEqual(s.ss.admitConn(max - 1), true)
+                assert.strictEqual(s.ss.admitConn(max), false)
+                assert.strictEqual(s.ss.admitConn(max + 5), false)
+                assert.deepStrictEqual(errs(s), ['server busy', 'server busy'])
+                assert.deepStrictEqual(refused(s).slice(3), [{ count: max, max }, { count: max + 5, max }])
+            }
+        })
+
+        it('預設上限為10000', function() {
+            let s = mkSrv()
+            assert.strictEqual(s.ss.admitConn(0), true)
+            assert.strictEqual(s.ss.admitConn(9999), true)
+            assert.strictEqual(s.ss.admitConn(10000), false)
+        })
+
+        it('count非0以上之安全整數 → 同步拋錯, 不發任何通知', function() {
+            let s = mkSrv({ opt: { maxConns: 1 } })
+            for (let v of [undefined, null, -1, 1.5, NaN, Infinity, '1', [], {}, 2 ** 53]) {
+                assert.throws(() => s.ss.admitConn(v), /^Error: invalid count: must be a non-negative integer$/)
+            }
+            assert.deepStrictEqual(s.ev, [])
+            assert.deepStrictEqual(s.tr, [])
+        })
+
+        it('已停止者: 仍回傳判定結果與觀察事件, 不發error', function() {
+            let s = mkSrv({ opt: { maxConns: 1 } })
+            s.ss.stopSessions()
+            assert.strictEqual(s.ss.admitConn(0), true)
+            assert.strictEqual(s.ss.admitConn(1), false)
+            assert.strictEqual(refused(s).length, 1)
+            assert.deepStrictEqual(errs(s), [])
+        })
+
+        it('error監聽者內再入: 同一段期間仍只發一次; 監聽者與觀察函數拋錯不改變判定', function() {
+            let s = mkSrv({ opt: { maxConns: 1 } })
+            let inner = []
+            s.wo.on('error', () => {
+                inner.push(s.ss.admitConn(1))
+                throw new Error('boom')
+            })
+            assert.strictEqual(s.ss.admitConn(1), false)
+            assert.deepStrictEqual(inner, [false])
+            assert.strictEqual(errs(s).filter((e) => e === 'server busy').length, 1)
+            assert.strictEqual(refused(s).length, 2)
+        })
+
+        it('與會期之登錄無關: 不影響attach與已登錄之連線', function() {
+            let s = mkSrv({ opt: { maxConns: 1 } })
+            attV(s, { id: 'a' })
+            assert.strictEqual(s.ss.admitConn(1), false)
+            attV(s, { id: 'b' })
+            assert.deepStrictEqual(s.ss.connIds().slice().sort(), ['a', 'b'])
+        })
+
+    })
+
 
     describe('checkConn', function() {
 

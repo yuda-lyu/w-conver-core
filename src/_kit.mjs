@@ -3,7 +3,8 @@ import getTrace from 'wsemi/src/getTrace.mjs'
 import getDiag from 'wsemi/src/getDiag.mjs'
 import isCallbackFun from 'wsemi/src/isCallbackFun.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
-import { ERR, ERR_CODES } from './protocol.mjs'
+import pm2resolve from 'wsemi/src/pm2resolve.mjs'
+import { ERR, isEndCode } from './protocol.mjs'
 import { prepareSend } from './chunks.mjs'
 import { authSecrets } from './authSecrets.mjs'
 import { pickTimer, isPosInt, isTimerMs, isChunkBytes, snapKeys, muteThen, safeTrace, TIMER_MAX } from './_util.mjs'
@@ -40,7 +41,7 @@ function chkPo(po, side) {
         }
     }
     if (side === 'server') {
-        return isPosInt(po.maxPendingBytesTotal) && isPosInt(po.maxInflightPerConn) &&
+        return isPosInt(po.maxPendingBytesTotal) && isPosInt(po.maxInflightPerConn) && isPosInt(po.maxConns) &&
             (po.verifyConn === null || typeof po.verifyConn === 'function') &&
             typeof po.verifyDenyAll === 'boolean' && Array.isArray(po.errs)
     }
@@ -302,10 +303,10 @@ function createKit(o, side) {
         return ctl
     }
 
-    //closeConn, 呼叫conn.close(reason)或conn.terminate(reason); reason限固定詞彙表(其餘以'disconnected'); 拋錯與拒絕不外洩
+    //closeConn, 呼叫conn.close(reason)或conn.terminate(reason)而不等待; reason限結束原因之詞彙(其餘以'disconnected'); 拋錯與拒絕不外洩
     //hard為true而terminate不可用(未提供、非函數、讀取拋錯)者改用close
     function closeConn(conn, reason, hard) {
-        let rs = ERR_CODES.indexOf(reason) >= 0 ? reason : ERR.DISCONNECTED
+        let rs = isEndCode(reason) ? reason : ERR.DISCONNECTED
         let fn = null
         if (hard === true) {
             try {
@@ -316,13 +317,7 @@ function createKit(o, side) {
             }
             catch (err) {}
         }
-        try {
-            let v = fn !== null ? Reflect.apply(fn, conn, [rs]) : conn.close(rs)
-            if (v && typeof v.catch === 'function') {
-                v.catch(() => {})
-            }
-        }
-        catch (err) {}
+        pm2resolve(() => fn !== null ? Reflect.apply(fn, conn, [rs]) : conn.close(rs))()
     }
 
     //sendControl, 呼叫conn.sendControl(obj); 拋錯與拒絕不外洩; 其本身同步拋錯者回傳false(控制訊息未送出), 其餘true(回傳值之讀取拋錯不算未送出)

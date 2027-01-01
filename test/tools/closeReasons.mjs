@@ -176,6 +176,9 @@ function closeReasons(files) {
         for (let n of nodes) {
             if (n.type === 'MemberExpression' && !n.computed && ['close', 'terminate'].includes(n.property.name)) {
                 let f = owner(n)
+                while (f !== null && f.type === 'ArrowFunctionExpression') { //closeConn內以箭頭函數包住者(交由pm2resolve呼叫)仍屬closeConn
+                    f = owner(f)
+                }
                 if (f === null || f.id === null || f.id === undefined || f.id.name !== 'closeConn') {
                     miss(n, `繞過closeConn: ${text.slice(n.start, n.end)}`)
                 }

@@ -237,13 +237,13 @@ function vocabIssues(t) {
         if (e[0] === 'error' && (e.length !== 2 || ERR_CODES.indexOf(e[1]) < 0)) {
             bad.push(`error事件之參數不屬ERR_CODES: ${String(e[1])}`)
         }
-        if (e[0] === 'connClose' && ERR_CODES.indexOf(e[1]) < 0) {
+        if (e[0] === 'connClose' && (ERR_CODES.indexOf(e[1]) < 0 || e[1] === 'can not connect')) {
             bad.push(`connClose之reason不屬ERR_CODES: ${String(e[1])}`)
         }
     }
     for (let fc of t.fcs) {
         for (let r of [...fc.closes, ...fc.terminates]) {
-            if (ERR_CODES.indexOf(r) < 0) {
+            if (ERR_CODES.indexOf(r) < 0 || r === 'can not connect') {
                 bad.push(`conn.close/terminate之reason不屬ERR_CODES: ${String(r)}`)
             }
         }
@@ -1060,11 +1060,11 @@ describe('unit-session-client', function() {
                 assert.doesNotThrow(() => t.cs.onDisconnect(info), lab(info))
                 assert.deepStrictEqual(evOf(t, 'connClose'), [[exp]], lab(info))
             }
-            //固定詞彙表之每個值皆原樣通過
+            //固定詞彙表之每個值皆原樣通過(只供通知之can not connect除外, 取code)
             for (let code of ERR_CODES) {
                 let t = setup()
-                t.cs.onDisconnect({ reason: code, code: 'disconnected' })
-                assert.deepStrictEqual(evOf(t, 'connClose'), [[code]])
+                t.cs.onDisconnect({ reason: code, code: 'disconnected by server' })
+                assert.deepStrictEqual(evOf(t, 'connClose'), [[code === 'can not connect' ? 'disconnected by server' : code]])
             }
         })
 
@@ -1187,6 +1187,269 @@ describe('unit-session-client', function() {
     })
 
 
+    describe('onConnectFail', function() {
+
+        //fail, 通報一次建立傳輸失敗
+        let fail = (t, info) => t.cs.onConnectFail(info)
+        let notes = (t) => t.logs.filter((l) => l.label === 'can not connect')
+        let failed = (t) => trOf(t, 'connect-failed').map(({ type, ...x }) => x)
+
+        it('每次失敗發connect-failed(attempt自1遞增), 同一段連不上期間只發一次error(can not connect)與一則診斷; 握手通過後重新計', async() => {
+            let t = setup({ connect: false })
+            for (let i = 0; i < 4; i++) {
+                assert.strictEqual(fail(t, { retry: true }), undefined)
+            }
+            assert.deepStrictEqual(failed(t), [{ attempt: 1 }, { attempt: 2 }, { attempt: 3 }, { attempt: 4 }])
+            assert.deepStrictEqual(evOf(t, 'error'), [['can not connect']])
+            assert.strictEqual(notes(t).length, 1)
+            assert.strictEqual(t.timer.pending(), 0, '不留計時器')
+            //通過握手即結束該期間
+            reconnect(t)
+            assert.deepStrictEqual(evOf(t, 'connOpen'), [[]])
+            disc(t)
+            assert.deepStrictEqual(evOf(t, 'error'), [['can not connect']], '中斷當下不發')
+            fail(t, { retry: true })
+            fail(t, { retry: true })
+            assert.deepStrictEqual(failed(t).slice(4), [{ attempt: 1 }, { attempt: 2 }])
+            assert.deepStrictEqual(evOf(t, 'error'), [['can not connect'], ['can not connect']])
+            assert.strictEqual(notes(t).length, 2)
+            await t.cs.close()
+        })
+
+        it('傳輸已連上而未通過握手即中斷者仍屬同一段期間: 計次延續、不重發error', async() => {
+            let t = setup({ connect: false })
+            fail(t, { retry: true })
+            for (let i = 0; i < 3; i++) {
+                reconnect(t, {}, false)
+                disc(t)
+                fail(t, { retry: true })
+            }
+            assert.deepStrictEqual(failed(t).map((x) => x.attempt), [1, 2, 3, 4])
+            assert.deepStrictEqual(evOf(t, 'error'), [['can not connect']])
+            await t.cs.close()
+        })
+
+        it('status限100～599之整數, 其餘(含讀取即拋錯、非一般物件之info)視為取不到而無此鍵; 觀察事件不含其他欄位', async() => {
+            let t = setup({ connect: false })
+            let boom = Object.defineProperty({ retry: true }, 'status', {
+                get() {
+                    throw new Error('boom')
+                },
+                enumerable: true,
+            })
+            let rows = [
+                [{ status: 100 }, 100], [{ status: 401 }, 401], [{ status: 503 }, 503], [{ status: 599 }, 599],
+                [{ status: 99 }], [{ status: 600 }], [{ status: 0 }], [{ status: -1 }], [{ status: 401.5 }], [{ status: NaN }], [{ status: Infinity }], [{ status: '503' }], [{ status: null }], [{ status: [503] }],
+                [{}], [undefined], [null], [5], ['x'], [[]], [new Date(0)], [new Map([['status', 503]])], [boom],
+            ]
+            for (let [info] of rows) {
+                assert.doesNotThrow(() => fail(t, info), lab(info))
+            }
+            assert.deepStrictEqual(failed(t), rows.map(([, status], i) => status === undefined ? { attempt: i + 1 } : { attempt: i + 1, status }))
+            assert.deepStrictEqual(evOf(t, 'error'), [['can not connect']])
+            await t.cs.close()
+        })
+
+        it('先診斷後事件; 診斷之識別文字為該詞, 原錯誤只在細節且其內之權杖已遮罩; getDetail只於通知時呼叫一次', async() => {
+            let order = []
+            let n = 0
+            let t = setup({ connect: false, opt: { logDetail: true, getToken: () => 'tok-zz-secret', funLog: (label, safe, detail) => order.push(['log', label, safe, detail]) } })
+            t.wo.on('error', (m) => order.push(['error', m]))
+            await t.cs.getAuthorization()
+            let getDetail = () => {
+                n += 1
+                return 'connect ECONNREFUSED 127.0.0.1:1 authorization=Bearer tok-zz-secret, echoed tok-zz-secret back' //後者無可辨識之前文, 須以已知之權杖遮罩
+            }
+            fail(t, { status: 503, retry: true, getDetail })
+            fail(t, { status: 503, retry: true, getDetail })
+            assert.strictEqual(n, 1)
+            assert.deepStrictEqual(order.map((x) => x.slice(0, 2)), [['log', 'can not connect'], ['error', 'can not connect']])
+            assert.strictEqual(JSON.stringify(order[0][2] === undefined ? null : order[0][2]).includes('ECONNREFUSED'), false, '安全欄不含原錯誤')
+            let detail = dumpAll(order[0][3])
+            assert.ok(detail.includes('ECONNREFUSED'), detail)
+            assert.ok(!detail.includes('tok-zz-secret'), detail)
+            await t.cs.close()
+        })
+
+        it('預設出口(未給funLog與logDetail)只印固定詞彙而不含原錯誤; getDetail非函數或拋錯者不影響通知', async() => {
+            let calls = []
+            let orig = { warn: console.warn, log: console.log, error: console.error }
+            for (let k of Object.keys(orig)) {
+                console[k] = (...a) => calls.push([k, ...a])
+            }
+            try {
+                let t = setup({ connect: false, opt: { funLog: undefined } })
+                fail(t, { retry: true, getDetail: () => 'connect ECONNREFUSED 127.0.0.1:1' })
+                await t.cs.close()
+            }
+            finally {
+                Object.assign(console, orig)
+            }
+            assert.strictEqual(calls.length, 1)
+            assert.deepStrictEqual(calls[0].slice(0, 2), ['error', 'can not connect'])
+            assert.ok(!dumpAll(calls).includes('ECONNREFUSED'))
+            for (let getDetail of [undefined, null, 'x', 5, {}, () => {
+                throw new Error('boom')
+            }]) {
+                let c = setup({ connect: false, opt: { logDetail: true } })
+                assert.doesNotThrow(() => fail(c, { retry: true, getDetail }))
+                assert.deepStrictEqual(evOf(c, 'error'), [['can not connect']])
+                assert.strictEqual(notes(c).length, 1)
+                await c.cs.close()
+            }
+        })
+
+        it('retry為false(不再重試): 只發觀察事件, 不發error與診斷; 非false之值一律視為會重試', async() => {
+            let t = setup({ connect: false })
+            fail(t, { status: 503, retry: false })
+            assert.deepStrictEqual(failed(t), [{ attempt: 1, status: 503 }])
+            assert.deepStrictEqual(t.ev, [])
+            assert.deepStrictEqual(t.logs, [])
+            t.cs.shutdown('disconnected')
+            for (let retry of [true, undefined, null, 0, '', 'false']) {
+                let c = setup({ connect: false })
+                fail(c, { retry })
+                assert.deepStrictEqual(evOf(c, 'error'), [['can not connect']], lab(retry))
+                await c.cs.close()
+            }
+        })
+
+        it('已永久關閉者(close、各種shutdown原因、onDenied、握手不合)無作用: 不計次、不發觀察事件與error', async() => {
+            let ends = {
+                close: (t) => t.cs.close(),
+                denied: (t) => t.cs.onDenied(),
+                mismatch: (t) => {
+                    reconnect(t, {}, false)
+                    t.cs.onHello({ v: 999 })
+                },
+                ...Object.fromEntries(['disconnected', 'protocol error', 'getToken failed', 'timeout'].map((code) => [code, (t) => t.cs.shutdown(code)])),
+            }
+            for (let [name, end] of Object.entries(ends)) {
+                let t = setup({ connect: false })
+                await end(t)
+                let ev = t.ev.slice()
+                let logs = t.logs.length
+                fail(t, { status: 503, retry: true })
+                assert.deepStrictEqual(failed(t), [], name)
+                assert.deepStrictEqual(t.ev, ev, name)
+                assert.strictEqual(t.logs.length, logs, name)
+            }
+        })
+
+        it('通知途中同步close(): 其後之通知不再發出, 終態為closed且不殘留計時器', async() => {
+            let rows = {
+                trace: [[], 0],
+                log: [[], 1],
+                error: [[['can not connect']], 1],
+            }
+            for (let [at, [errors, logs]] of Object.entries(rows)) {
+                let t
+                let cut = (x) => x === at && t.cs.close()
+                t = setup({
+                    connect: false,
+                    opt: {
+                        funLog: (label) => {
+                            t.seen.push(label)
+                            cut('log')
+                        },
+                    },
+                    extra: {
+                        trace: (type, info) => {
+                            t.tr.push({ type, ...info })
+                            cut('trace')
+                        },
+                    },
+                })
+                t.seen = []
+                t.wo.on('error', () => cut('error'))
+                let a = call(t, 'f', 1)
+                fail(t, { retry: true })
+                fail(t, { retry: true })
+                assert.deepStrictEqual(failed(t), [{ attempt: 1 }], at)
+                assert.deepStrictEqual(evOf(t, 'error'), errors, at)
+                assert.strictEqual(t.seen.length, logs, at)
+                await rejects(a, 'closed', at)
+                await rejects(call(t, 'f', 1), 'closed', at)
+                assert.strictEqual(t.timer.pending(), 0, at)
+            }
+        })
+
+        it('通知途中同步execute()與再入onConnectFail(): 呼叫照排隊政策於其後連上時送出, 通知不多發', async() => {
+            let calls = []
+            let t = setup({ connect: false })
+            t.wo.on('error', () => {
+                calls.push(call(t, 'f', calls.length))
+                if (calls.length === 1) {
+                    fail(t, { retry: true })
+                }
+            })
+            fail(t, { retry: true })
+            assert.deepStrictEqual(failed(t), [{ attempt: 1 }, { attempt: 2 }])
+            assert.deepStrictEqual(evOf(t, 'error'), [['can not connect']])
+            assert.strictEqual(calls.length, 1)
+            reconnect(t)
+            await idle()
+            assert.strictEqual(lastReq(t).func, 'f')
+            assert.strictEqual(calls[0].state, 'pending')
+            await t.cs.close()
+            await rejects(calls[0], 'closed')
+        })
+
+        it('連不上期間之排隊呼叫不因通知而落定: 直到自身逾時、signal或永久關閉', async() => {
+            let t = setup({ connect: false, opt: { timeout: 5000 } })
+            let ac = new AbortController()
+            let why = { why: 'stop' }
+            let a = call(t, 'a', 1)
+            let b = call(t, 'b', 1, undefined, { signal: ac.signal })
+            await idle()
+            for (let i = 0; i < 3; i++) {
+                fail(t, { retry: true })
+            }
+            await idle()
+            assert.deepStrictEqual([a.state, b.state], ['pending', 'pending'])
+            ac.abort(why)
+            await rejects(b, why)
+            t.timer.advance(3000)
+            let c = callPush(t, 1)
+            await idle()
+            t.timer.advance(2000)
+            await rejects(a, 'timeout')
+            assert.strictEqual(c.state, 'pending')
+            t.cs.shutdown('disconnected')
+            await rejects(c, 'disconnected')
+            assert.strictEqual(t.timer.pending(), 0)
+        })
+
+        it('監聽者、觀察函數拋錯不外洩; 未給觀察函數者照常通知', async() => {
+            let t = setup({ connect: false })
+            t.wo.on('error', () => {
+                throw new Error('boom')
+            })
+            assert.doesNotThrow(() => fail(t, { retry: true }))
+            await t.cs.close()
+            let c = setup({ connect: false, extra: { trace: undefined } })
+            fail(c, { retry: true })
+            assert.deepStrictEqual(evOf(c, 'error'), [['can not connect']])
+            await c.cs.close()
+        })
+
+        it('onHello回傳本次呼叫是否使連線通過握手', async() => {
+            let t = setup({ hello: false })
+            assert.strictEqual(t.cs.onHello({ ...HELLO }), true)
+            assert.strictEqual(t.cs.onHello({ ...HELLO }), false, '重複之hello')
+            disc(t)
+            assert.strictEqual(t.cs.onHello({ ...HELLO }), false, '已無連線')
+            let bad = setup({ hello: false })
+            assert.strictEqual(bad.cs.onHello({ ...HELLO, v: 1 }), false, '不合者')
+            let closed = setup({ hello: false })
+            await closed.cs.close()
+            assert.strictEqual(closed.cs.onHello({ ...HELLO }), false, '已關閉')
+            await t.cs.close()
+        })
+
+    })
+
+
     describe('onDenied', function() {
 
         //§7.3(11) 第 6 列
@@ -1246,7 +1509,7 @@ describe('unit-session-client', function() {
 
         //§7.3(11) 第 7 列
         it('固定詞彙表之每個 code: 在途、排隊與其後之呼叫皆以該 code reject, 連線以該 code 關閉', async() => {
-            for (let code of ERR_CODES) {
+            for (let code of ERR_CODES.filter((c) => c !== 'can not connect')) { //該詞只供通知, 見下一案
                 let n = 0
                 let t = setup({ opt: { getToken: () => (++n === 2 ? new Promise(() => {}) : 'tok') } })
                 let a = await startCall(t, 'a', 1)
@@ -1264,7 +1527,7 @@ describe('unit-session-client', function() {
 
         //§7.3(11) 第 7 列
         it('code 不屬固定詞彙表(或型別不合)者以 disconnected 關閉, conn.close 之 reason 恆屬 ERR_CODES', async() => {
-            for (let code of [undefined, null, 5, {}, [], 'weird', '', '__proto__', ['closed'], 'closed '.repeat(3)]) {
+            for (let code of [undefined, null, 5, {}, [], 'weird', '', '__proto__', ['closed'], 'closed '.repeat(3), 'can not connect']) {
                 let t = setup()
                 t.cs.shutdown(code)
                 await rejects(call(t, 'f', 1), 'disconnected', lab(code))
